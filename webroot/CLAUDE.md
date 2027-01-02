@@ -8,6 +8,7 @@ KernelSU 模块 WebUI，Vite + Vue 3 + vue-router（hash）+ Tailwind 3.4。
 cd webroot
 npm install
 npm run dev        # 本地开发服务器
+npm run typecheck  # vue-tsc --noEmit 类型检查
 npm run build      # 输出到 module/webroot/
 npm run preview
 ```
@@ -18,13 +19,13 @@ npm run preview
 index.html              主题初始化脚本（首帧前）+ 挂载点
 src/main.ts             i18n → createApp → router → loadSession
 src/router.ts           hash 路由：/ /target /keybox /rkp
-src/lib/ksu.ts          宿主探测（hasHost/canSpawn）、exec/spawn、应用名与图标
+src/lib/ksu.ts          宿主探测（hasHost）、exec/spawn（带超时保护）、应用名与图标
 src/lib/api.ts          唯一的命令出口：拼 --json 参数、解析信封、抛 ApiError
 src/lib/i18n.ts         字典加载、t()、setLanguage；缺键返回键名
 src/lib/format.ts       字节/时间/指纹格式化
-src/state/session.ts    --bootstrap 结果单例，跨页共享
-src/components/ui/      AppButton/AppSheet/AppBadge/SegmentedControl/AppIcon/EmptyState
-src/components/layout/  AppBar/DeviceInfo/SectionCard/NavRow/PreferencesSheet
+src/state/session.ts    --bootstrap 结果单例，跨页共享，失败支持重试
+src/components/ui/      AppButton/AppBusyOverlay/AppSheet/AppBadge/SegmentedControl/AppIcon/EmptyState
+src/components/layout/  AppBar/DeviceHeader/SectionCard/NavRow/PreferencesSheet
 src/pages/              HomePage/TargetPage/KeyboxPage/RkpPage
 src/styles/tokens.css   设计令牌（明/暗两套，纯 hex/rgba）
 src/styles/tailwind.css Tailwind 入口与全局基样式
@@ -48,7 +49,7 @@ public/i18n/*.json      运行时字典（zh/en/ja）
 
 **样式**：颜色只通过 `tokens.css` 的 CSS 变量，Tailwind 配置把它们映射成
 `bg-surface` / `text-muted` 这类工具类。不要在组件里写死色值；不要使用
-`color-mix()`、`:has()`、`dvh`，构建目标是 `chrome87`。
+`color-mix()`、`:has()`，动态视口高度仅在 `@supports (height: 100dvh)` 中渐进增强（主回退为 `vh`），构建目标是 `chrome87`。
 
 **i18n**：新增文案必须同时补 `public/i18n/{zh,en,ja}.json` 三份，键集合保持一致；
 动态键（如 `rkp.code.<code>`）用 `hasKey()` 判断后再取。

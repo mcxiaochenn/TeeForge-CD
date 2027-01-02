@@ -165,86 +165,72 @@ fn build_android() -> Result<()> {
         if !clang.is_file() {
             return Err(format!("NDK clang 不存在 [missing]: {}", clang.display()).into());
         }
-        for artifact in ARTIFACTS {
-            build_artifact(
-                &workspace,
-                &ndk,
-                &clang,
-                abi,
-                artifact,
-                &version,
-                &output_root,
-            )?;
-        }
+        build_abi(&workspace, &ndk, &clang, abi, &version, &output_root)?;
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_artifact(
+fn build_abi(
     workspace: &Path,
     ndk: &Path,
     clang: &Path,
     abi: &Abi,
-    artifact: &Artifact,
     version: &str,
     output_root: &Path,
 ) -> Result<()> {
-    let rustflags = format!("-Clink-arg=--target={}", abi.clang);
+    // 保留外部 RUSTFLAGS 并追加目标链接参数；每个 ABI 单次 cargo build 同时编译两个 crate。
+    // Preserve caller RUSTFLAGS and build both workspace binaries in a single cargo invocation per ABI.
+    let link_arg = format!("-Clink-arg=--target={}", abi.clang);
+    let rustflags = match env::var("RUSTFLAGS") {
+        Ok(existing) if !existing.trim().is_empty() => format!("{existing} {link_arg}"),
+        _ => link_arg,
+    };
     let mut cargo = Command::new("cargo");
     cargo
         .current_dir(workspace)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            artifact.package,
-            "--target",
-            abi.rust,
-        ])
-        .env(abi.cargo_linker_env, clang)
-        .env("RUSTFLAGS", rustflags);
-    // 只有主程序把版本号编进二进制；弱隐二进制不读这个变量。
-    // Only the main binary embeds the version; the weak-hiding binary ignores it.
-    if artifact.package == "teeforge" {
-        cargo.env("TEEFORGE_VERSION", version);
+        .args(["build", "--release", "--locked"]);
+    for artifact in ARTIFACTS {
+        cargo.args(["-p", artifact.package]);
     }
+    cargo
+        .args(["--target", abi.rust])
+        .env(abi.cargo_linker_env, clang)
+        .env("RUSTFLAGS", rustflags)
+        .env("TEEFORGE_VERSION", version);
     command_ok(
         &mut cargo,
-        &format!(
-            "构建 {} {} [Build {} {}]",
-            abi.android, artifact.package, abi.android, artifact.package
-        ),
+        &format!("构建 {} [Build {}]", abi.android, abi.android),
     )?;
 
-    let source = workspace
-        .join("target")
-        .join(abi.rust)
-        .join("release")
-        .join(artifact.binary);
-    let destination = output_root.join(abi.android).join(artifact.binary);
-    fs::create_dir_all(destination.parent().expect("destination parent"))?;
-    fs::copy(&source, &destination)?;
-    if artifact.package == "teeforge" {
-        fs::copy(
-            &source,
-            output_root
-                .parent()
-                .expect("out parent")
-                .join(format!("teeforge-{}", abi.android)),
-        )?;
+    for artifact in ARTIFACTS {
+        let source = workspace
+            .join("target")
+            .join(abi.rust)
+            .join("release")
+            .join(artifact.binary);
+        let destination = output_root.join(abi.android).join(artifact.binary);
+        fs::create_dir_all(destination.parent().expect("destination parent"))?;
+        fs::copy(&source, &destination)?;
+        if artifact.package == "teeforge" {
+            fs::copy(
+                &source,
+                output_root
+                    .parent()
+                    .expect("out parent")
+                    .join(format!("teeforge-{}", abi.android)),
+            )?;
+        }
+        let size = fs::metadata(&destination)?.len();
+        if size > artifact.max_size {
+            return Err(format!(
+                "{} {} 体积 {} 超过上限 [binary exceeds size limit]: {}",
+                abi.android, artifact.binary, size, artifact.max_size
+            )
+            .into());
+        }
+        verify_elf(&destination, abi.elf_machine, ndk)?;
+        println!("    {} {}: {} bytes", abi.android, artifact.binary, size);
     }
-    let size = fs::metadata(&destination)?.len();
-    if size > artifact.max_size {
-        return Err(format!(
-            "{} {} 体积 {} 超过上限 [binary exceeds size limit]: {}",
-            abi.android, artifact.binary, size, artifact.max_size
-        )
-        .into());
-    }
-    verify_elf(&destination, abi.elf_machine, ndk)?;
-    println!("    {} {}: {} bytes", abi.android, artifact.binary, size);
     Ok(())
 }
 
@@ -377,27 +363,57 @@ fn build_webui(workspace: &Path) -> Result<()> {
     // CI 和正式打包不设置该变量，仍然必须从锁定依赖完整构建。
     // Escape hatch for restricted hosts only; CI and release builds never set it.
     if env::var_os("TEEFORGE_SKIP_WEBUI").is_some() {
+        if !workspace.join("module/webroot/index.html").is_file() {
+            return Err(
+                "TEEFORGE_SKIP_WEBUI 已设置但 module/webroot/index.html 不存在 [Missing built WebUI]"
+                    .into(),
+            );
+        }
         println!("==> 跳过 WebUI 构建 [Skipping WebUI build] (TEEFORGE_SKIP_WEBUI)");
         return Ok(());
     }
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
     let webroot = workspace.join("webroot");
-    let npm_cache = workspace.join("out").join("npm-cache");
-    fs::create_dir_all(&npm_cache)?;
+    // 仅在非 CI 且外部未指定 NPM_CONFIG_CACHE 时使用仓库内缓存目录，避免覆盖 CI 的 setup-node 缓存。
+    // Only point NPM_CONFIG_CACHE to out/npm-cache locally so CI's actions/setup-node cache stays intact.
+    let local_cache = if env::var_os("CI").is_none() && env::var_os("NPM_CONFIG_CACHE").is_none() {
+        let dir = workspace.join("out").join("npm-cache");
+        fs::create_dir_all(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let mut ci_cmd = Command::new(npm);
+    ci_cmd
+        .current_dir(&webroot)
+        .args(["ci", "--ignore-scripts"]);
+    if let Some(dir) = &local_cache {
+        ci_cmd.env("NPM_CONFIG_CACHE", dir);
+    }
     command_ok(
-        Command::new(npm)
-            .current_dir(&webroot)
-            .env("NPM_CONFIG_CACHE", &npm_cache)
-            .args(["ci", "--ignore-scripts"]),
+        &mut ci_cmd,
         "安装 WebUI 锁定依赖 [Install locked WebUI dependencies]",
     )?;
+
+    let mut typecheck_cmd = Command::new(npm);
+    typecheck_cmd
+        .current_dir(&webroot)
+        .args(["run", "typecheck"]);
+    if let Some(dir) = &local_cache {
+        typecheck_cmd.env("NPM_CONFIG_CACHE", dir);
+    }
     command_ok(
-        Command::new(npm)
-            .current_dir(&webroot)
-            .env("NPM_CONFIG_CACHE", &npm_cache)
-            .args(["run", "build"]),
-        "构建 WebUI [Build WebUI]",
-    )
+        &mut typecheck_cmd,
+        "检查 WebUI TypeScript 类型 [Typecheck WebUI]",
+    )?;
+
+    let mut build_cmd = Command::new(npm);
+    build_cmd.current_dir(&webroot).args(["run", "build"]);
+    if let Some(dir) = &local_cache {
+        build_cmd.env("NPM_CONFIG_CACHE", dir);
+    }
+    command_ok(&mut build_cmd, "构建 WebUI [Build WebUI]")
 }
 
 fn git_output(workspace: &Path, args: &[&str]) -> Result<String> {
@@ -530,6 +546,18 @@ fn create_zip(stage: &Path, destination: &Path) -> Result<()> {
     if !entries.iter().any(|line| line.ends_with(".sha256")) {
         return Err("ZIP 缺少 .sha256 [ZIP is missing .sha256]".into());
     }
+    if !entries
+        .iter()
+        .any(|line| line == "LICENSE" || line.ends_with("/LICENSE"))
+    {
+        return Err("ZIP 缺少 LICENSE [ZIP is missing LICENSE]".into());
+    }
+    if !entries
+        .iter()
+        .any(|line| line.ends_with("webroot/index.html"))
+    {
+        return Err("ZIP 缺少 webroot/index.html [ZIP is missing webroot/index.html]".into());
+    }
     verify_archive_shell_files_lf(destination, &entries)?;
     Ok(())
 }
@@ -589,11 +617,20 @@ fn package() -> Result<()> {
     }
     copy_tree(&out.join("bin"), &runtime)?;
     fs::copy(workspace.join("README.md"), stage.join("README"))?;
+    // 遵循 GPL-3.0-or-later §4/§6，随分发二进制包附带许可证全文副本。
+    // Include the GPL-3.0-or-later LICENSE copy in distributed module packages.
+    fs::copy(workspace.join("LICENSE"), stage.join("LICENSE"))?;
 
     let version = env::var("VERSION").unwrap_or(teeforge_version(&workspace)?);
     let version_code = env::var("VERSION_CODE")
         .unwrap_or(git_output(&workspace, &["rev-list", "--count", "HEAD"])?);
     let channel = env::var("BUILD_CHANNEL").unwrap_or_else(|_| "release".into());
+    if !matches!(channel.as_str(), "release" | "dev") {
+        return Err(format!(
+            "未知 BUILD_CHANNEL [Unknown BUILD_CHANNEL]: {channel}（仅支持 release|dev）"
+        )
+        .into());
+    }
     let mut module_prop = fs::read_to_string(stage.join("module.prop"))?;
     replace_property(&mut module_prop, "version", &version);
     replace_property(&mut module_prop, "versionCode", &version_code);
@@ -604,6 +641,12 @@ fn package() -> Result<()> {
             "updateJson",
             "https://teeforge.mcxiaochen.top/files/dev/update/dev.json",
         );
+        // 在暂存区动态生成 dev 默认配置（debug=1），避免污染源码树下的 module/config.conf。
+        // Generate dev config.conf (debug=1) in staging instead of dirtying module/ in the source tree.
+        fs::write(
+            stage.join("config.conf"),
+            "# TeeForge-CD User Configuration (dev build)\ndebug=1\nblhide=1\nblhide_boot=1\nblhide_security=1\nblhide_vendor=1\nblhide_oem=1\nblhide_secureboot=1\nblhide_realme=1\nblhide_recovery=1\nblhide_developer=1\nblhide_selinux=1\nblhide_virtual=1\nblhide_delete=1\n",
+        )?;
     }
     fs::write(stage.join("module.prop"), module_prop)?;
     write_checksums(&stage)?;
@@ -647,38 +690,49 @@ fn verify_outputs() -> Result<()> {
 mod tests {
     use super::*;
 
+    fn extract_section<'a>(source: &'a str, name: &str) -> Result<&'a str> {
+        let begin_marker = format!("# --- BEGIN: {name} ---");
+        let end_marker = format!("# --- END: {name} ---");
+        let start = source
+            .find(&begin_marker)
+            .ok_or_else(|| format!("missing anchor {begin_marker}"))?
+            + begin_marker.len();
+        let end = source
+            .find(&end_marker)
+            .ok_or_else(|| format!("missing anchor {end_marker}"))?;
+        if end <= start {
+            return Err(format!("invalid anchor order for {name}").into());
+        }
+        Ok(&source[start..end])
+    }
+
+    const LOG_STUBS: &str = "ui_print() { printf '%s\\n' \"$*\"; }\nlog_ok() { ui_print \"  [OK]   $1\"; }\nlog_info() { ui_print \"  [INFO] $1\"; }\nlog_skip() { ui_print \"  [SKIP] $1\"; }\nlog_warn() { ui_print \"  [WARN] $1\"; }\nlog_fail() { ui_print \"  [FAIL] $1\"; }\n";
+
     #[test]
     fn installer_freezes_omk_detection_and_prefers_pending_module() -> Result<()> {
         let directory = env::temp_dir().join(format!("teeforge-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory)?;
         let source = fs::read_to_string(root().join("module/customize.sh"))?;
-        let start = source
-            .find("OMK_ENABLED=0")
-            .ok_or("missing OMK detection")?;
-        let end = source
-            .find("# 生成用户配置")
-            .ok_or("missing system config boundary")?;
-        let snippet = &source[start..end];
-        let shell = if cfg!(windows) {
-            "C:/Program Files/Git/bin/bash.exe"
-        } else {
-            "sh"
-        };
+        let snippet = extract_section(&source, "backend-detect")?;
+        let shell = shell_binary(false);
         // 同一沙箱连续模拟安装与升级，不接触设备路径。
         // Simulate install/upgrade in one sandbox without touching device paths.
         let active = directory.join("modules/oh_my_keymint");
         let pending = directory.join("modules_update/oh_my_keymint");
         fs::create_dir_all(directory.join("teeforge"))?;
-        let run = |expected: bool| -> Result<()> {
+        let run = |expected: bool| -> Result<String> {
             let sandbox = directory.to_string_lossy().replace('\\', "/");
             let script = format!(
-                "set -eu\nui_print() {{ :; }}\nTEEFORGE_DIR='{sandbox}/teeforge'\nROOT_METHOD=Test\nROOT_VERSION=1\n{}",
+                "set -eu\n{LOG_STUBS}TEEFORGE_DIR='{sandbox}/teeforge'\nROOT_METHOD=Test\nROOT_VERSION=1\n{}",
                 snippet
                     .replace(
                         "/data/adb/modules_update",
                         &format!("{sandbox}/modules_update")
                     )
                     .replace("/data/adb/modules/", &format!("{sandbox}/modules/"))
+                    .replace("/data/adb/tricky_store", &format!("{sandbox}/tricky_store"))
+                    .replace("/data/adb/teesim", &format!("{sandbox}/teesim"))
             );
             let output = Command::new(shell).args(["-c", &script]).output()?;
             assert!(
@@ -686,23 +740,33 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            // 安装日志不再把内部整数 0/1 甩给用户。
+            assert!(!stdout.contains(": 0"), "{stdout}");
+            assert!(!stdout.contains(": 1"), "{stdout}");
             let config = fs::read_to_string(directory.join("teeforge/sys.conf"))?;
             assert!(config.contains(&format!("omk_enabled={}\n", u8::from(expected))));
             assert!(config.contains("omk_injector_config=/data/misc/keystore/omk/injector.toml\n"));
             assert!(!config.contains("prop_tool="));
-            Ok(())
+            // 已废弃的死键不得再写入 sys.conf。
+            assert!(!config.contains("packages_xml="));
+            assert!(!config.contains("sources_conf="));
+            Ok(stdout)
         };
-        run(false)?;
+        let out_absent = run(false)?;
+        assert!(out_absent.contains("[SKIP] Oh My Keymint (OMK)"));
         fs::create_dir_all(directory.join("omk-data"))?;
         run(false)?;
         fs::create_dir_all(&active)?;
         fs::write(active.join("module.prop"), "id=wrong\n")?;
         run(false)?;
         fs::write(active.join("module.prop"), "id=oh_my_keymint\n")?;
-        run(true)?;
+        let out_enabled = run(true)?;
+        assert!(out_enabled.contains("[OK]   Oh My Keymint (OMK)"));
         for marker in ["disable", "remove"] {
             fs::write(active.join(marker), "")?;
-            run(false)?;
+            let out_marker = run(false)?;
+            assert!(out_marker.contains("[SKIP] Oh My Keymint (OMK)"));
             fs::remove_file(active.join(marker))?;
         }
         fs::create_dir_all(&pending)?;
@@ -726,12 +790,7 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory)?;
         let source = fs::read_to_string(root().join("module/customize.sh"))?;
-        let start = source
-            .find("# 选择当前设备对应的二进制")
-            .ok_or("missing ABI selection")?;
-        let banner = "ui_print \"  架构 [ABI]: $ARCH\"";
-        let end = source.find(banner).ok_or("missing ABI banner")? + banner.len();
-        let snippet = &source[start..end];
+        let snippet = extract_section(&source, "abi-select")?;
 
         // 四个 ABI 目录都放最小 ELF 头，只有 arm64 的 machine 与模拟设备一致。
         // Every ABI directory gets a minimal ELF header; only arm64 matches the fake device.
@@ -749,14 +808,10 @@ mod tests {
         }
 
         let script = format!(
-            "set -eu\nui_print() {{ :; }}\nabort() {{ echo \"abort: $*\" >&2; exit 1; }}\ngetprop() {{ echo arm64-v8a; }}\nMODPATH='{}'\n{snippet}\n",
+            "set -eu\n{LOG_STUBS}abort() {{ echo \"abort: $*\" >&2; exit 1; }}\ngetprop() {{ echo arm64-v8a; }}\nMODPATH='{}'\n{snippet}\n",
             directory.to_string_lossy().replace('\\', "/")
         );
-        let shell = if cfg!(windows) {
-            "C:/Program Files/Git/bin/bash.exe"
-        } else {
-            "sh"
-        };
+        let shell = shell_binary(false);
         let output = Command::new(shell).args(["-c", &script]).output()?;
         assert!(
             output.status.success(),
@@ -820,13 +875,7 @@ mod tests {
         fs::create_dir_all(directory.join("mod/runtime"))?;
 
         let source = fs::read_to_string(root().join("module/customize.sh"))?;
-        let start = source
-            .find("# 检查已有安装")
-            .ok_or("missing existing installation check")?;
-        let end = source
-            .find("# 创建目录")
-            .ok_or("missing create directories boundary")?;
-        let snippet = &source[start..end];
+        let snippet = extract_section(&source, "existing-install")?;
         let shell = shell_binary(false);
         let sandbox = directory.to_string_lossy().replace('\\', "/");
 
@@ -866,7 +915,7 @@ mod tests {
             }
             let tf_dir_str = teeforge_dir.to_string_lossy().replace('\\', "/");
             let script = format!(
-                "set -eu\nui_print() {{ :; }}\nMODPATH='{sandbox}/mod'\nTEEFORGE_DIR='{tf_dir_str}'\nCONFIG_FILE=\"$TEEFORGE_DIR/config.conf\"\n{snippet}\n"
+                "set -eu\n{LOG_STUBS}MODPATH='{sandbox}/mod'\nTEEFORGE_DIR='{tf_dir_str}'\nCONFIG_FILE=\"$TEEFORGE_DIR/config.conf\"\nFRESH_INSTALL=1\n{snippet}\n"
             );
             let output = Command::new(shell).args(["-c", &script]).output()?;
             assert!(

@@ -167,9 +167,9 @@ fn vendor_of(value: &str, kind: Kind) -> Option<Vendor> {
     match kind {
         Kind::Manufacturer => manufacturer(value),
         Kind::Model => qualcomm_model(value).then_some(Vendor::Qualcomm),
-        Kind::Hardware => {
-            manufacturer(value).or_else(|| qualcomm_model(value).then_some(Vendor::Qualcomm))
-        }
+        Kind::Hardware => manufacturer(value).or_else(|| {
+            (qualcomm_model(value) || qualcomm_codename(value)).then_some(Vendor::Qualcomm)
+        }),
         Kind::Family => {
             if value.eq_ignore_ascii_case("snapdragon") {
                 Some(Vendor::Qualcomm)
@@ -224,6 +224,32 @@ fn manufacturer(value: &str) -> Option<Vendor> {
         | "broadcom" => Some(Vendor::Other),
         _ => None,
     }
+}
+
+fn qualcomm_codename(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "kona"
+            | "lahaina"
+            | "taro"
+            | "waipio"
+            | "kalama"
+            | "pineapple"
+            | "sun"
+            | "crow"
+            | "cliffs"
+            | "volcano"
+            | "tuna"
+            | "canoe"
+            | "niobe"
+            | "lito"
+            | "bengal"
+            | "holi"
+            | "cape"
+            | "ukee"
+            | "parrot"
+            | "ravelin"
+    )
 }
 
 fn qualcomm_model(value: &str) -> bool {
@@ -305,5 +331,13 @@ mod tests {
     fn sysfs_family_snapdragon_counts_as_qualcomm() {
         let detection = classify(&[], &pairs(&[("/sys/devices/soc0/family", "Snapdragon")]));
         assert_eq!(detection.state, State::Qualcomm);
+    }
+
+    #[test]
+    fn qualcomm_platform_codename_is_recognized() {
+        for codename in ["kalama", "pineapple", "sun"] {
+            let detection = classify(&pairs(&[("ro.board.platform", codename)]), &[]);
+            assert_eq!(detection.state, State::Qualcomm, "{codename}");
+        }
     }
 }

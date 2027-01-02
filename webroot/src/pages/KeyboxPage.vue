@@ -8,7 +8,7 @@ import AppIcon from '../components/ui/AppIcon.vue';
 import AppSheet from '../components/ui/AppSheet.vue';
 import SegmentedControl from '../components/ui/SegmentedControl.vue';
 import SectionCard from '../components/layout/SectionCard.vue';
-import { api } from '../lib/api';
+import { api, formatApiError, type KeyboxTarget } from '../lib/api';
 import { t } from '../lib/i18n';
 import { loadSession, session } from '../state/session';
 
@@ -16,7 +16,13 @@ const router = useRouter();
 const source = ref<'rkp' | 'remote'>('remote');
 const remoteSlot = ref<'1' | '2' | '3'>('1');
 const force = ref(false);
-const slotOptions = computed(() => ['1', '2', '3'].map(value => ({ value, label: t('keybox.slot.option', { n: value }), disabled: busy.value })));
+const slotOptions = computed(() =>
+  ['1', '2', '3'].map((value) => ({
+    value,
+    label: t('keybox.slot.option', { n: value }),
+    disabled: busy.value,
+  })),
+);
 function selectSlot(value: string) {
   if (!busy.value && (value === '1' || value === '2' || value === '3')) remoteSlot.value = value;
 }
@@ -34,6 +40,13 @@ const confirmOpen = ref(false);
 
 const rkpAvailable = computed(() => artifacts.value);
 const canApply = computed(() => source.value === 'remote' || rkpAvailable.value);
+
+/** 优先按 `role === 'backend'` 统计后端写入数，无 `role` 字段时兼容旧版按全部目标统计。 */
+function countWrittenTargets(targets: KeyboxTarget[]): number {
+  const hasRoles = targets.some((target) => target.role !== undefined);
+  const relevant = hasRoles ? targets.filter((target) => target.role === 'backend') : targets;
+  return relevant.filter((target) => target.changed).length;
+}
 
 async function refresh() {
   try {
@@ -64,14 +77,19 @@ async function apply() {
   result.value = '';
   log.value = '';
   try {
-    const report = await api.keybox(source.value, Number(remoteSlot.value) as 1 | 2 | 3, force.value, (chunk) => {
-      log.value += chunk;
-    });
-    result.value = t('keybox.result', { n: report.targets.filter(target => target.changed).length });
+    const report = await api.keybox(
+      source.value,
+      Number(remoteSlot.value) as 1 | 2 | 3,
+      force.value,
+      (chunk) => {
+        log.value += chunk;
+      },
+    );
+    result.value = t('keybox.result', { n: countWrittenTargets(report.targets) });
     confirmOpen.value = false;
     await loadSession(true);
   } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : String(failure);
+    error.value = formatApiError(failure);
     confirmOpen.value = false;
   } finally {
     busy.value = false;
@@ -207,6 +225,6 @@ async function apply() {
       </template>
     </AppSheet>
 
-    <AppBusyOverlay :open="busy" :label="t('common.busy.keybox')" />
+    <AppBusyOverlay :open="busy" :label="t('common.busy.keybox')" :log="log" />
   </div>
 </template>

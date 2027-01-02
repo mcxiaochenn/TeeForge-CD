@@ -1,7 +1,46 @@
+use crate::atomic_file;
 use crate::config;
 use crate::error::Result;
 use crate::logging::{self, Level};
 use std::path::Path;
+
+/// Root 管理器元数据表：统一收拢探测标记、数据目录与内置 busybox 路径。
+/// Single table of root-manager markers, data directories, and bundled busybox paths.
+pub(crate) struct RootManager {
+    pub(crate) name: &'static str,
+    pub(crate) env_marker: &'static str,
+    pub(crate) version_env: &'static str,
+    pub(crate) data_dir: &'static str,
+    pub(crate) busybox_path: &'static str,
+    pub(crate) busybox_label: &'static str,
+}
+
+pub(crate) const ROOT_MANAGERS: &[RootManager] = &[
+    RootManager {
+        name: "KernelSU",
+        env_marker: "KSU",
+        version_env: "KSU_VER_CODE",
+        data_dir: "/data/adb/ksu",
+        busybox_path: "/data/adb/ksu/bin/busybox",
+        busybox_label: "KernelSU busybox",
+    },
+    RootManager {
+        name: "APatch",
+        env_marker: "APATCH",
+        version_env: "APATCH_VER_CODE",
+        data_dir: "/data/adb/ap",
+        busybox_path: "/data/adb/ap/bin/busybox",
+        busybox_label: "APatch busybox",
+    },
+    RootManager {
+        name: "Magisk",
+        env_marker: "MAGISK_VER_CODE",
+        version_env: "MAGISK_VER_CODE",
+        data_dir: "/data/adb/magisk",
+        busybox_path: "/data/adb/magisk/busybox",
+        busybox_label: "Magisk busybox",
+    },
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RootInfo {
@@ -20,27 +59,19 @@ fn detect_with(
     env_value: impl Fn(&str) -> Option<String>,
     is_dir: impl Fn(&str) -> bool,
 ) -> RootInfo {
-    for (marker, version, method) in [
-        ("KSU", "KSU_VER_CODE", "KernelSU"),
-        ("APATCH", "APATCH_VER_CODE", "APatch"),
-        ("MAGISK_VER_CODE", "MAGISK_VER_CODE", "Magisk"),
-    ] {
-        if env_value(marker).is_some() {
+    for manager in ROOT_MANAGERS {
+        if env_value(manager.env_marker).is_some() {
             return RootInfo {
-                method: method.into(),
-                version: env_value(version).unwrap_or_else(|| "unknown".into()),
+                method: manager.name.into(),
+                version: env_value(manager.version_env).unwrap_or_else(|| "unknown".into()),
             };
         }
     }
 
-    for (path, method) in [
-        ("/data/adb/ksu", "KernelSU"),
-        ("/data/adb/ap", "APatch"),
-        ("/data/adb/magisk", "Magisk"),
-    ] {
-        if is_dir(path) {
+    for manager in ROOT_MANAGERS {
+        if is_dir(manager.data_dir) {
             return RootInfo {
-                method: method.into(),
+                method: manager.name.into(),
                 version: "unknown".into(),
             };
         }
@@ -54,8 +85,16 @@ fn detect_with(
 }
 
 pub(crate) fn save(path: &Path, info: &RootInfo) -> Result<()> {
-    config::update_key(path, "root_method", &info.method)?;
-    config::update_key(path, "root_version", &info.version)
+    // 合并为单次原子写，减少闪存写放大与双写窗口。
+    // Batch both keys into a single atomic write.
+    let bytes = config::render_updated_keys(
+        path,
+        &[
+            ("root_method", &info.method),
+            ("root_version", &info.version),
+        ],
+    )?;
+    atomic_file::write(path, &bytes)
 }
 
 #[cfg(test)]

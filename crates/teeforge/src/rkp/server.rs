@@ -22,6 +22,8 @@ use std::time::Duration;
 const MAX_RESPONSE: usize = 1024 * 1024;
 const MAX_CHALLENGE_LEN: usize = 64;
 const HTTP_TIMEOUT_SECS: u64 = 30;
+const MAX_ERROR_BODY_BYTES: usize = 512;
+const RETRY_DELAYS_MS: &[u64] = &[500, 1500];
 
 fn server_fail(code: impl Into<String>, message: impl Into<String>) -> TfError {
     TfError::staged(
@@ -110,10 +112,57 @@ fn post(url: &str, body: &[u8], tmp_root: &Path) -> Result<Vec<u8>> {
         let request = directory.join("request.bin");
         let response = directory.join("response.bin");
         write_private(&request, body)?;
-        post_with_tools(url, &request, &response)
+        post_with_retry(
+            || post_with_tools(url, &request, &response),
+            std::thread::sleep,
+        )
     })();
     let _ = fs::remove_dir_all(&directory);
     result
+}
+
+fn is_retryable(error: &TfError) -> bool {
+    matches!(
+        (error.stage(), error.code()),
+        (
+            Some("server"),
+            Some("http_429" | "http_500" | "http_502" | "http_503" | "http_504")
+        ) | (
+            Some("transport"),
+            Some("all_transports_failed" | "exec_failed" | "exit_nonzero")
+        )
+    )
+}
+
+fn post_with_retry(
+    mut attempt: impl FnMut() -> Result<Vec<u8>>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<Vec<u8>> {
+    let mut last_error = match attempt() {
+        Ok(bytes) => return Ok(bytes),
+        Err(error) => error,
+    };
+    for (index, delay_ms) in RETRY_DELAYS_MS.iter().enumerate() {
+        if !is_retryable(&last_error) {
+            return Err(last_error);
+        }
+        logging::log(
+            Level::Warn,
+            format!(
+                "RKP 请求遇到瞬态错误，{}ms 后重试（{}/{}）[Transient RKP error; retrying in {}ms]: {last_error}",
+                delay_ms,
+                index + 1,
+                RETRY_DELAYS_MS.len(),
+                delay_ms
+            ),
+        );
+        sleep(Duration::from_millis(*delay_ms));
+        match attempt() {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 fn post_with_tools(url: &str, request: &Path, response: &Path) -> Result<Vec<u8>> {
@@ -134,10 +183,11 @@ fn post_with_tools(url: &str, request: &Path, response: &Path) -> Result<Vec<u8>
 
     let mut errors = Vec::new();
     for (label, command) in attempts {
+        let _ = fs::remove_file(response);
         match run_post(command, label, response) {
             Ok(bytes) => {
                 logging::log(
-                    Level::Info,
+                    Level::Debug,
                     format!("RKP 传输工具 [RKP transport]: {label}"),
                 );
                 return Ok(bytes);
@@ -159,12 +209,15 @@ fn post_with_tools(url: &str, request: &Path, response: &Path) -> Result<Vec<u8>
 
 fn curl_command(url: &str, request: &Path, response: &Path) -> Command {
     let mut command = Command::new("curl");
+    let max_size = MAX_RESPONSE.to_string();
     command.args([
         "-sS",
         "--max-time",
         &HTTP_TIMEOUT_SECS.to_string(),
         "--connect-timeout",
         "10",
+        "--max-filesize",
+        &max_size,
         "--request",
         "POST",
         "--header",
@@ -193,9 +246,13 @@ fn wget_command(
     let mut command = Command::new(program);
     if is_busybox {
         command.arg("wget");
+        command.args(["-q", "--timeout=30", "-O"]);
+    } else {
+        // GNU wget 在 -q 下会隐藏 HTTP 状态行；使用 -nv 以便解析 444/4xx/5xx。
+        // GNU wget hides HTTP status under -q; use -nv so 444/4xx/5xx can be detected.
+        command.args(["-nv", "--timeout=30", "-O"]);
     }
     command
-        .args(["-q", "--timeout=30", "-O"])
         .arg(response)
         .arg("--header=Content-Type: application/cbor")
         .arg("--header=Accept: application/cbor")
@@ -203,6 +260,70 @@ fn wget_command(
         .arg(request)
         .arg(url);
     command
+}
+
+fn read_error_body(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ERROR_BODY_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => {
+            let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!clean.is_empty()).then_some(clean)
+        }
+        Err(_) => Some(format!(
+            "hex:{}",
+            crate::hex_encode(&bytes[..bytes.len().min(64)])
+        )),
+    }
+}
+
+/// 从 wget / busybox wget stderr 中提取 HTTP 状态码（如 444、503），避免将服务端拒绝误报成传输失败。
+/// Extract HTTP status code from wget/busybox stderr so server rejections (e.g., 444) are never masked.
+fn parse_wget_http_status(stderr: &str) -> Option<u16> {
+    for line in stderr.lines() {
+        for marker in ["HTTP/1.1 ", "HTTP/1.0 ", "HTTP/2 ", "ERROR "] {
+            if let Some(rest) = line.split(marker).nth(1) {
+                let digits = rest
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .collect::<Vec<_>>();
+                if digits.len() == 3
+                    && let Ok(code) = std::str::from_utf8(&digits).unwrap_or("").parse::<u16>()
+                    && (400..600).contains(&code)
+                {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn http_status_error(status: u16, response: &Path) -> TfError {
+    let body = read_error_body(response);
+    let mut raw = json!({ "http_status": status });
+    if let Some(excerpt) = &body {
+        raw["body"] = json!(excerpt);
+    }
+    if status == 444 {
+        return server_fail(
+            "not_registered",
+            "设备未在 Google RKP 注册 [device not registered]",
+        )
+        .with_raw(raw);
+    }
+    let detail = match &body {
+        Some(excerpt) if !excerpt.starts_with("hex:") => format!("HTTP {status}: {excerpt}"),
+        _ => format!("HTTP {status}"),
+    };
+    server_fail(format!("http_{status}"), detail).with_raw(raw)
 }
 
 fn run_post(command: Command, label: &str, response: &Path) -> Result<Vec<u8>> {
@@ -216,6 +337,12 @@ fn run_post(command: Command, label: &str, response: &Path) -> Result<Vec<u8>> {
     )
     .map_err(|error| transport_fail("exec_failed", error.to_string()))?;
     if !output.status.success() {
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        if label != "curl"
+            && let Some(status) = parse_wget_http_status(&stderr_text)
+        {
+            return Err(http_status_error(status, response));
+        }
         let code = output.status.code().unwrap_or(128);
         let summary = process::stderr_summary_bounded(&output.stderr, 200);
         let detail = if summary.is_empty() {
@@ -239,18 +366,8 @@ fn run_post(command: Command, label: &str, response: &Path) -> Result<Vec<u8>> {
                 ),
             )
         })?;
-        if status == 444 {
-            return Err(server_fail(
-                "not_registered",
-                "设备未在 Google RKP 注册 [device not registered]",
-            )
-            .with_raw(json!({ "http_status": status })));
-        }
         if !(200..300).contains(&status) {
-            return Err(
-                server_fail(format!("http_{status}"), format!("HTTP {status}"))
-                    .with_raw(json!({ "http_status": status })),
-            );
+            return Err(http_status_error(status, response));
         }
     }
     read_response(response)
@@ -467,5 +584,65 @@ mod tests {
             Value::Array(vec![Value::Bytes(vec![2]), Value::Bytes(vec![3])]),
         ])]));
         assert!(parse_certificates(&body).is_err());
+    }
+
+    #[test]
+    fn retry_retries_transient_503_and_skips_444() {
+        let mut attempts = 0;
+        let ok = post_with_retry(
+            || {
+                attempts += 1;
+                if attempts < 2 {
+                    Err(server_fail("http_503", "HTTP 503"))
+                } else {
+                    Ok(vec![1, 2, 3])
+                }
+            },
+            |_| {},
+        )
+        .expect("second attempt should succeed");
+        assert_eq!(attempts, 2);
+        assert_eq!(ok, vec![1, 2, 3]);
+
+        let mut permanent_attempts = 0;
+        let err = post_with_retry(
+            || {
+                permanent_attempts += 1;
+                Err(server_fail("not_registered", "HTTP 444"))
+            },
+            |_| {},
+        )
+        .expect_err("444 must not retry");
+        assert_eq!(permanent_attempts, 1);
+        assert_eq!(err.code(), Some("not_registered"));
+    }
+
+    #[test]
+    fn parses_wget_http_444_and_preserves_error_body() {
+        assert_eq!(
+            parse_wget_http_status("wget: server returned error: HTTP/1.1 444 No Response"),
+            Some(444)
+        );
+        assert_eq!(
+            parse_wget_http_status("2026-11-01 00:00:00 ERROR 503: Service Unavailable."),
+            Some(503)
+        );
+        assert_eq!(parse_wget_http_status("wget: bad address"), None);
+
+        let dir = std::env::temp_dir().join(format!("teeforge-rkp-errbody-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let resp = dir.join("response.bin");
+        fs::write(&resp, b"Invalid CSR signature").unwrap();
+        let err = http_status_error(400, &resp);
+        assert_eq!(err.stage(), Some("server"));
+        assert_eq!(err.code(), Some("http_400"));
+        assert!(err.message().contains("Invalid CSR signature"));
+        assert_eq!(
+            err.raw()
+                .and_then(|v| v.get("body"))
+                .and_then(|v| v.as_str()),
+            Some("Invalid CSR signature")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

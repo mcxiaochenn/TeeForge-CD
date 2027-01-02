@@ -7,14 +7,19 @@ rust-version.workspace = true
 
 [dependencies]
 base64.workspace = true
-ciborium.workspace = true
 libc.workspace = true
-p256.workspace = true
+pkcs8.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
 x509-cert.workspace = true
 roxmltree = "0.20.0"
+
+# 设备端 RKP 密码学与 CBOR 依赖仅编入 arm64 Android 与主机测试目标，裁剪其余 3 个 Android ABI。
+# Device RKP crypto/CBOR deps are compiled only for arm64 Android and non-Android hosts (for tests).
+[target.'cfg(any(not(target_os = "android"), target_arch = "aarch64"))'.dependencies]
+ciborium.workspace = true
+p256.workspace = true
 
 # 仅 arm64 Android 存在 KeymasterUtils 厂商 ABI。
 # The KeymasterUtils vendor ABI exists only on arm64 Android.

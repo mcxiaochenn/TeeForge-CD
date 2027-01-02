@@ -18,6 +18,8 @@ pub struct HideConfig {
     pub selinux: bool,
     pub virtual_device: bool,
     pub delete: bool,
+    /// 允许在 `userdebug`/`test-keys` 指纹设备上仍强制改写 `ro.*.build.type`/`tags`（默认关闭以免制造跨属性矛盾）。
+    pub force_build_markers: bool,
 }
 
 impl Default for HideConfig {
@@ -35,6 +37,7 @@ impl Default for HideConfig {
             selinux: true,
             virtual_device: true,
             delete: true,
+            force_build_markers: false,
         }
     }
 }
@@ -75,6 +78,7 @@ impl HideConfig {
             "blhide_selinux" => self.selinux = flag,
             "blhide_virtual" => self.virtual_device = flag,
             "blhide_delete" => self.delete = flag,
+            "blhide_force_build" => self.force_build_markers = flag,
             _ => {}
         }
     }

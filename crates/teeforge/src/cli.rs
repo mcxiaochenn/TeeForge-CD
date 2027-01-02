@@ -9,7 +9,7 @@ use crate::rkp;
 use crate::rootdetect;
 use crate::target;
 use crate::volume;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,7 @@ struct Options {
     keybox_validate: Option<PathBuf>,
     rkp_status: bool,
     rkp_issue: bool,
+    rkp_variant: Option<String>,
     rkp_artifacts: bool,
     rkp_delete: bool,
     rkp_probe: bool,
@@ -33,6 +34,7 @@ struct Options {
     bootstrap: bool,
     json: bool,
     rootdetect: bool,
+    no_save: bool,
     update_desc: bool,
     skip_rootdetect: bool,
     volume: Option<u64>,
@@ -76,6 +78,21 @@ fn parse(args: &[String]) -> Result<Options> {
             }
             "--rkp-status" => options.rkp_status = true,
             "--rkp-issue" => options.rkp_issue = true,
+            "--rkp-variant" => {
+                index += 1;
+                let value = need_value(index - 1, "--rkp-variant")?.clone();
+                if !rkp::is_known_variant(&value) {
+                    return Err(TfError::staged(
+                        "cli",
+                        "rkp_variant",
+                        format!(
+                            "未知 --rkp-variant 值 [Unknown --rkp-variant]: {value}（可选 auto/{}）",
+                            rkp::VARIANT_NAMES.join("/")
+                        ),
+                    ));
+                }
+                options.rkp_variant = Some(value);
+            }
             "--rkp-artifacts" => options.rkp_artifacts = true,
             "--rkp-delete" => options.rkp_delete = true,
             "--rkp-probe" => options.rkp_probe = true,
@@ -92,6 +109,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--bootstrap" => options.bootstrap = true,
             "--json" => options.json = true,
             "--rootdetect" => options.rootdetect = true,
+            "--no-save" => options.no_save = true,
             "--update-desc" => options.update_desc = true,
             "--no-rootdetect" => options.skip_rootdetect = true,
             "--verbose" => options.verbose = true,
@@ -133,6 +151,16 @@ fn parse(args: &[String]) -> Result<Options> {
             "Keybox 参数必须搭配 --keybox [Keybox arguments require --keybox]",
         ));
     }
+    if options.no_save && !options.rootdetect {
+        return Err(TfError::new(
+            "--no-save 只能搭配 --rootdetect [--no-save requires --rootdetect]",
+        ));
+    }
+    if options.rkp_variant.is_some() && !options.rkp_issue {
+        return Err(TfError::new(
+            "--rkp-variant 只能搭配 --rkp-issue [--rkp-variant requires --rkp-issue]",
+        ));
+    }
     let other_action = options.generate
         || options.rootdetect
         || options.update_desc
@@ -156,24 +184,33 @@ fn parse(args: &[String]) -> Result<Options> {
     Ok(options)
 }
 
-fn effective_keybox(options: &Options, config: &Config) -> Result<Config> {
+fn effective_config(options: &Options, config: &Config) -> Result<Config> {
     let mut effective = config.clone();
-    if let Some(source) = &options.source {
-        effective.keybox_source = KeyboxSource::parse(source).ok_or_else(|| {
-            TfError::staged("cli", "source", "未知 Keybox 来源 [Unknown keybox source]")
-        })?;
+    if options.keybox {
+        if let Some(source) = &options.source {
+            effective.keybox_source = KeyboxSource::parse(source).ok_or_else(|| {
+                TfError::staged("cli", "source", "未知 Keybox 来源 [Unknown keybox source]")
+            })?;
+        }
+        if effective.keybox_source != KeyboxSource::Remote
+            && (options.remote_slot.is_some() || options.force)
+        {
+            return Err(TfError::staged(
+                "cli",
+                "remote_only",
+                "槽位与强制参数只用于远程池 [Slot/force require remote source]",
+            ));
+        }
+        if let Some(slot) = options.remote_slot {
+            effective.keybox_remote_slot = slot;
+        }
     }
-    if effective.keybox_source != KeyboxSource::Remote
-        && (options.remote_slot.is_some() || options.force)
-    {
-        return Err(TfError::staged(
-            "cli",
-            "remote_only",
-            "槽位与强制参数只用于远程池 [Slot/force require remote source]",
-        ));
-    }
-    if let Some(slot) = options.remote_slot {
-        effective.keybox_remote_slot = slot;
+    if let Some(variant) = &options.rkp_variant {
+        if variant.eq_ignore_ascii_case("auto") {
+            effective.rkp_ta_variant = None;
+        } else {
+            effective.rkp_ta_variant = Some(variant.clone());
+        }
     }
     Ok(effective)
 }
@@ -195,6 +232,9 @@ fn usage(program: &str) {
     println!("  --source SOURCE     keybox 来源 remote/rkp [Keybox source]");
     println!("  --rkp-status        检查设备端 RKP 条件 [Check device RKP prerequisites]");
     println!("  --rkp-issue         设备端 RKP 签发并保存产物 [Issue RKP artifacts]");
+    println!(
+        "  --rkp-variant NAME  指定 RKP TA 调用变体（auto 或 --rkp-probe 变体名） [TA call variant]"
+    );
     println!("  --rkp-artifacts     列出 RKP 产物 [List RKP artifacts]");
     println!("  --rkp-delete        删除 RKP 产物 [Delete RKP artifacts]");
     println!(
@@ -203,6 +243,9 @@ fn usage(program: &str) {
     println!("  --bootstrap         输出首屏信息 [Emit bootstrap information]");
     println!("  --json              以 JSON 输出 [Emit JSON]");
     println!("  --rootdetect        检测 root 方式并输出 [Detect root method]");
+    println!(
+        "  --no-save           搭配 --rootdetect 只读输出，不写 sys.conf [Do not write sys.conf]"
+    );
     println!("  --update-desc       更新模块描述 [Update module description]");
     println!("  --no-rootdetect     跳过 root 检测 [Skip root detection]");
     println!("  --volume SEC        音量键监听 [Volume key listen]");
@@ -231,7 +274,17 @@ pub fn run(args: Vec<String>) -> i32 {
             eprintln!("--rkp-ta-worker 需要目录路径 [requires a directory]");
             return 2;
         };
-        return match rkp::execute_worker(std::path::Path::new(directory)) {
+        let variant = match args.get(3) {
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    eprintln!("变体序号非法 [invalid variant index]");
+                    return 2;
+                }
+            },
+            None => None,
+        };
+        return match rkp::execute_worker(Path::new(directory), variant) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!("{error}");
@@ -249,7 +302,7 @@ pub fn run(args: Vec<String>) -> i32 {
             eprintln!("变体序号非法 [invalid variant index]");
             return 2;
         };
-        return match rkp::execute_probe(std::path::Path::new(directory), variant) {
+        return match rkp::execute_probe(Path::new(directory), variant) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!("{error}");
@@ -298,19 +351,15 @@ pub fn run(args: Vec<String>) -> i32 {
         .clone()
         .unwrap_or_else(|| PathBuf::from(USER_CONFIG));
     let config = Config::load(&user_config);
-    let config = if options.keybox {
-        match effective_keybox(&options, &config) {
-            Ok(config) => config,
-            Err(error) => {
-                if options.json {
-                    return json::fail(&error);
-                }
-                eprintln!("{error}");
-                return 1;
+    let config = match effective_config(&options, &config) {
+        Ok(config) => config,
+        Err(error) => {
+            if options.json {
+                return json::fail(&error);
             }
+            eprintln!("{error}");
+            return 1;
         }
-    } else {
-        config
     };
     logging::init(&config, options.verbose);
 
@@ -319,10 +368,11 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 
     if options.rkp_status {
-        for line in rkp::status_lines(&config) {
+        let (lines, available) = rkp::status_report(&config);
+        for line in lines {
             println!("{line}");
         }
-        return if rkp::available() { 0 } else { 1 };
+        return if available { 0 } else { 1 };
     }
 
     let no_action = !options.generate
@@ -339,10 +389,11 @@ pub fn run(args: Vec<String>) -> i32 {
         && !options.bootstrap
         && options.volume.is_none();
     if args.len() == 1 && no_action {
+        // 无参数入口只读展示帮助，不写 sys.conf，避免只读探查留下写副作用。
+        // Bare invocation prints help read-only without modifying sys.conf.
         banner();
         let root = rootdetect::detect();
         println!("Root: {} (v{})\n", root.method, root.version);
-        let _ = rootdetect::save(std::path::Path::new(SYS_CONFIG), &root);
         usage(program);
         return 0;
     }
@@ -365,10 +416,7 @@ pub fn run(args: Vec<String>) -> i32 {
             Level::Info,
             format!("Root: {} (v{})", root.method, root.version),
         );
-        record(
-            rootdetect::save(std::path::Path::new(SYS_CONFIG), &root),
-            &mut failed,
-        );
+        record(rootdetect::save(Path::new(SYS_CONFIG), &root), &mut failed);
     }
     if options.bootstrap {
         for line in info::bootstrap_lines(&config) {
@@ -388,10 +436,19 @@ pub fn run(args: Vec<String>) -> i32 {
             options.save_selection.then_some(user_config.as_path()),
         ) {
             Ok(report) => {
+                let backend_count = report
+                    .targets
+                    .iter()
+                    .filter(|t| t.role == "backend")
+                    .count();
+                let written_count = report
+                    .targets
+                    .iter()
+                    .filter(|t| t.role == "backend" && t.changed)
+                    .count();
                 println!(
-                    "来源 Source: {}，目标 {} 个 [targets]",
-                    report.source.label(),
-                    report.targets.len()
+                    "来源 Source: {}，已更新 {written_count}/{backend_count} 个后端目标 [updated backends]",
+                    report.source.label()
                 );
                 record(description::update(&config), &mut failed);
             }
@@ -459,10 +516,9 @@ pub fn run(args: Vec<String>) -> i32 {
     if options.rootdetect {
         let root = rootdetect::detect();
         println!("{}\n{}", root.method, root.version);
-        record(
-            rootdetect::save(std::path::Path::new(SYS_CONFIG), &root),
-            &mut failed,
-        );
+        if !options.no_save {
+            record(rootdetect::save(Path::new(SYS_CONFIG), &root), &mut failed);
+        }
     }
     if let Some(timeout) = options.volume {
         match volume::listen(timeout) {
@@ -517,6 +573,29 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
     if options.target_mode.is_some() {
         commands.push("target-mode");
     }
+    let mut non_json_commands = Vec::new();
+    if options.rootdetect {
+        non_json_commands.push("rootdetect");
+    }
+    if options.update_desc {
+        non_json_commands.push("update-desc");
+    }
+    if options.volume.is_some() {
+        non_json_commands.push("volume");
+    }
+    if !non_json_commands.is_empty() {
+        return json::fail(
+            &TfError::staged(
+                "cli",
+                "json_unsupported",
+                format!(
+                    "以下命令不支持 --json 输出 [Commands do not support --json]: {}",
+                    non_json_commands.join(", ")
+                ),
+            )
+            .with_raw(json!({ "unsupported": non_json_commands })),
+        );
+    }
     if commands.len() != 1 {
         return json::fail(
             &TfError::staged(
@@ -533,28 +612,7 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
         return 0;
     }
     if options.generate {
-        let value = target::generate(config).map(|outcome| match outcome {
-            target::GenerateOutcome::SkippedNoBackend => json!({
-                "state": "skipped",
-                "reason": "no_backend",
-            }),
-            target::GenerateOutcome::Unchanged {
-                package_count,
-                backend_count,
-            } => json!({
-                "state": "unchanged",
-                "packages": package_count,
-                "backends": backend_count,
-            }),
-            target::GenerateOutcome::Updated {
-                package_count,
-                backend_count,
-            } => json!({
-                "state": "updated",
-                "packages": package_count,
-                "backends": backend_count,
-            }),
-        });
+        let value = target::generate(config).map(|outcome| outcome.to_json());
         return json::finish(value);
     }
     if options.keybox {
@@ -567,10 +625,20 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
             json!({
                 "source": report.source.label(),
                 "remote_slot": report.remote_slot,
-                "targets": report.targets.iter().map(|(path, changed)| json!({
-                    "path": path.display().to_string(),
-                    "changed": changed,
-                })).collect::<Vec<_>>(),
+                "targets": report.targets.iter().map(|target| {
+                    let mut item = json!({
+                        "path": target.path.display().to_string(),
+                        "changed": target.changed,
+                        "role": target.role,
+                    });
+                    if let Some(backend) = target.backend {
+                        item["backend"] = json!(backend);
+                    }
+                    if let Some(display_name) = target.display_name {
+                        item["display_name"] = json!(display_name);
+                    }
+                    item
+                }).collect::<Vec<_>>(),
             })
         });
         let code = json::finish(value);
@@ -585,14 +653,11 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
     }
     if options.rkp_issue {
         let value = rkp::issue_and_save(config).map(|saved| {
-            let meta =
-                serde_json::from_str::<Value>(&fs::read_to_string(&saved.meta).unwrap_or_default())
-                    .unwrap_or(Value::Null);
             json!({
                 "keybox": saved.keybox.display().to_string(),
                 "chain": saved.chain.display().to_string(),
                 "meta_file": saved.meta.display().to_string(),
-                "meta": meta,
+                "meta": saved.meta_value,
             })
         });
         let code = json::finish(value);
@@ -636,15 +701,16 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
 mod tests {
     use super::*;
 
+    fn parse_args(args: &[&str]) -> Result<Options> {
+        parse(
+            &std::iter::once("teeforge".to_owned())
+                .chain(args.iter().map(|s| (*s).to_owned()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
     #[test]
     fn keybox_modifiers_validate_before_side_effects() {
-        let parse_args = |args: &[&str]| {
-            parse(
-                &std::iter::once("teeforge".to_owned())
-                    .chain(args.iter().map(|s| (*s).to_owned()))
-                    .collect::<Vec<_>>(),
-            )
-        };
         for args in [
             vec!["--force"],
             vec!["--remote-slot", "2"],
@@ -653,8 +719,11 @@ mod tests {
             vec!["--keybox", "--remote-slot", "x"],
             vec!["--keybox", "--force", "--generate"],
             vec!["--keybox-validate", "file", "--keybox"],
+            vec!["--no-save"],
+            vec!["--rkp-variant", "zero-buffer"],
+            vec!["--rkp-issue", "--rkp-variant", "bogus"],
         ] {
-            assert!(parse_args(&args).is_err());
+            assert!(parse_args(&args).is_err(), "{args:?}");
         }
         let options = parse_args(&[
             "--keybox",
@@ -668,7 +737,7 @@ mod tests {
         .unwrap();
         assert!(options.force && options.save_selection);
         assert_eq!(
-            effective_keybox(&options, &Config::default())
+            effective_config(&options, &Config::default())
                 .unwrap()
                 .keybox_remote_slot,
             2
@@ -678,11 +747,25 @@ mod tests {
             ..Config::default()
         };
         let options = parse_args(&["--keybox", "--force"]).unwrap();
-        assert!(effective_keybox(&options, &rkp).is_err());
+        assert!(effective_config(&options, &rkp).is_err());
         let options = parse_args(&["--keybox", "--source", "rkp", "--remote-slot", "1"]).unwrap();
-        assert!(effective_keybox(&options, &Config::default()).is_err());
+        assert!(effective_config(&options, &Config::default()).is_err());
         let options = parse_args(&["--keybox"]).unwrap();
         assert!(!options.save_selection && !options.force);
+    }
+
+    #[test]
+    fn rootdetect_no_save_and_rkp_variant_parse_cleanly() {
+        let rd = parse_args(&["--rootdetect", "--no-save"]).unwrap();
+        assert!(rd.rootdetect && rd.no_save);
+
+        let rkp_opts = parse_args(&["--rkp-issue", "--rkp-variant", "zero-buffer"]).unwrap();
+        let eff = effective_config(&rkp_opts, &Config::default()).unwrap();
+        assert_eq!(eff.rkp_ta_variant.as_deref(), Some("zero-buffer"));
+
+        let auto_opts = parse_args(&["--rkp-issue", "--rkp-variant", "auto"]).unwrap();
+        let eff_auto = effective_config(&auto_opts, &eff).unwrap();
+        assert_eq!(eff_auto.rkp_ta_variant, None);
     }
 
     #[test]

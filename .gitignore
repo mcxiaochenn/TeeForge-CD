@@ -6,7 +6,6 @@ module/runtime/
 docs/private/*
 !docs/private/README.md
 target/
-.astro/
 node_modules/
 
 # IDE

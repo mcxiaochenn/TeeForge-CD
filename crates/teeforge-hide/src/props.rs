@@ -23,8 +23,8 @@ struct Entry {
     category: Category,
 }
 
-// 目标值对应「官方锁定 + user 版系统」；每条属性只写一次。
-// Target values describe a locked user-release system; each property is written once.
+// 目标值对应「官方锁定 + user 版系统」；每条属性只改已存在项，绝不凭空创建。
+// Target values describe a locked user-release system; existing properties only, never created.
 const ENTRIES: &[Entry] = &[
     // Bootloader / AVB
     Entry {
@@ -75,6 +75,8 @@ const ENTRIES: &[Entry] = &[
         category: Category::Boot,
     },
     // 系统安全 / 调试
+    // 不强改 ro.crypto.state：出厂加密设备本就是 encrypted，而 DFE 解密 ROM 强改会破坏锁屏/Keystore。
+    // Never force ro.crypto.state: encrypted ROMs already report encrypted, while DFE ROMs break if spoofed.
     Entry {
         name: "ro.secure",
         value: "1",
@@ -100,12 +102,7 @@ const ENTRIES: &[Entry] = &[
         value: "0",
         category: Category::Security,
     },
-    Entry {
-        name: "ro.crypto.state",
-        value: "encrypted",
-        category: Category::Security,
-    },
-    // 厂商同步属性
+    // 厂商同步属性（含通用 vendor.boot.* 与 ro.vendor.boot.*）
     Entry {
         name: "ro.vendor.boot.warranty_bit",
         value: "0",
@@ -114,6 +111,21 @@ const ENTRIES: &[Entry] = &[
     Entry {
         name: "ro.vendor.warranty_bit",
         value: "0",
+        category: Category::Vendor,
+    },
+    Entry {
+        name: "ro.vendor.boot.verifiedbootstate",
+        value: "green",
+        category: Category::Vendor,
+    },
+    Entry {
+        name: "ro.vendor.boot.vbmeta.device_state",
+        value: "locked",
+        category: Category::Vendor,
+    },
+    Entry {
+        name: "vendor.boot.flash.locked",
+        value: "1",
         category: Category::Vendor,
     },
     Entry {
@@ -131,14 +143,11 @@ const ENTRIES: &[Entry] = &[
         value: "enforcing",
         category: Category::Vendor,
     },
-    // OEM 解锁 / 熔丝标记
+    // OEM 解锁 / 熔丝标记（仅在设备原存在该属性时改写）
+    // 注意：官方零售锁定机出厂即 ro.oem_unlock_supported=1 + sys.oem_unlock_allowed=0，
+    // 强改 ro.oem_unlock_supported=0 反而偏离原厂指纹，因此只收紧 sys.oem_unlock_allowed。
     Entry {
         name: "sys.oem_unlock_allowed",
-        value: "0",
-        category: Category::Oem,
-    },
-    Entry {
-        name: "ro.oem_unlock_supported",
         value: "0",
         category: Category::Oem,
     },
@@ -157,8 +166,41 @@ const ENTRIES: &[Entry] = &[
         value: "1",
         category: Category::Oem,
     },
+    // OnePlus / Oplus
+    Entry {
+        name: "ro.boot.op.flash.locked",
+        value: "1",
+        category: Category::Oem,
+    },
+    Entry {
+        name: "ro.boot.oplus.flash.locked",
+        value: "1",
+        category: Category::Oem,
+    },
+    // Samsung Knox（仅三星存在这些属性，非三星设备不会创建）
+    Entry {
+        name: "ro.boot.em.status",
+        value: "0x0",
+        category: Category::Oem,
+    },
+    Entry {
+        name: "ro.boot.kg.bit",
+        value: "00",
+        category: Category::Oem,
+    },
+    Entry {
+        name: "ro.security.vaultkeeper.feature",
+        value: "1",
+        category: Category::Oem,
+    },
+    // SecureBoot（含小米/HyperOS ro.secureboot.devicelock）
     Entry {
         name: "ro.secureboot.lockstate",
+        value: "locked",
+        category: Category::SecureBoot,
+    },
+    Entry {
+        name: "ro.secureboot.devicelock",
         value: "locked",
         category: Category::SecureBoot,
     },
@@ -210,11 +252,9 @@ const RECOVERY_PROPS: &[&str] = &[
     "vendor.boot.bootmode",
 ];
 
-const DELETE_PROPS: &[&str] = &[
-    "ro.boot.verifiedbooterror",
-    "ro.boot.verifyerrorpart",
-    "ro.build.selinux",
-];
+// 仅删除瞬态启动错误标记；不删除存在于 build.prop 的 ro.build.selinux，避免在属性 trie 留下删除痕迹。
+// Delete transient boot-error props only; never delete ro.build.selinux from build.prop to avoid trie tombstones.
+const DELETE_PROPS: &[&str] = &["ro.boot.verifiedbooterror", "ro.boot.verifyerrorpart"];
 
 // 分区构建标记：ro.build.* 之外，各分区还各有一份 ro.<part>.build.*。
 // Per-partition build markers: ro.build.* plus ro.<part>.build.* for each partition.
@@ -232,6 +272,7 @@ pub struct Plan {
     pub deletes: Vec<String>,
     pub missing: Vec<String>,
     pub absent_deletes: usize,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -246,6 +287,17 @@ pub struct Outcome {
     pub tool_unavailable: Option<String>,
 }
 
+/// 判断 `ro.build.fingerprint` 是否包含非正式发行标识（userdebug/eng/test-keys/dev-keys）。
+/// Detect whether `ro.build.fingerprint` indicates a non-release build.
+fn fingerprint_is_non_release(fp: &str) -> bool {
+    fp.contains(":userdebug/")
+        || fp.contains(":eng/")
+        || fp.ends_with("/test-keys")
+        || fp.ends_with("/dev-keys")
+        || fp.contains("/test-keys:")
+        || fp.contains("/dev-keys:")
+}
+
 pub fn plan(config: &HideConfig, dump: &[(String, String)]) -> Plan {
     let lookup = dump
         .iter()
@@ -254,6 +306,7 @@ pub fn plan(config: &HideConfig, dump: &[(String, String)]) -> Plan {
     let mut assignments = Vec::new();
     let mut missing = Vec::new();
     let mut seen = HashSet::new();
+    let mut warnings = Vec::new();
 
     for entry in ENTRIES {
         if !config.category(entry.category) {
@@ -272,11 +325,23 @@ pub fn plan(config: &HideConfig, dump: &[(String, String)]) -> Plan {
     }
 
     if config.security {
-        for (name, current) in dump {
-            for (suffix, value) in BUILD_SUFFIXES {
-                if matches_build(name, suffix) {
-                    push(&mut assignments, &mut seen, name, value, current);
-                    break;
+        let fp_non_release = lookup
+            .get("ro.build.fingerprint")
+            .is_some_and(|fp| fingerprint_is_non_release(fp));
+        if fp_non_release && !config.force_build_markers {
+            // 第三方 userdebug/test-keys ROM 若仅改 build.type/tags 而不改 fingerprint，会制造强跨属性矛盾；
+            // 且 RKP 依赖真实 fingerprint，因此默认跳过并提示（可通过 blhide_force_build=1 显式开启）。
+            warnings.push(
+                "ro.build.fingerprint 含 userdebug/eng/test-keys，已跳过 ro.*.build.type/tags 改写以避免跨属性矛盾（可设 blhide_force_build=1 强制开启） [Skipped build.type/tags rewrite to avoid fingerprint mismatch]"
+                    .to_owned(),
+            );
+        } else {
+            for (name, current) in dump {
+                for (suffix, value) in BUILD_SUFFIXES {
+                    if matches_build(name, suffix) {
+                        push(&mut assignments, &mut seen, name, value, current);
+                        break;
+                    }
                 }
             }
         }
@@ -311,6 +376,7 @@ pub fn plan(config: &HideConfig, dump: &[(String, String)]) -> Plan {
         deletes,
         missing,
         absent_deletes,
+        warnings,
     }
 }
 
@@ -481,16 +547,21 @@ mod tests {
     }
 
     #[test]
-    fn build_markers_cover_ro_build_and_partitions() {
+    fn build_markers_cover_ro_build_and_partitions_on_release_fingerprint() {
         let plan = plan(
             &HideConfig::default(),
             &dump(&[
+                (
+                    "ro.build.fingerprint",
+                    "brand/prod/dev:15/AP3A/123:user/release-keys",
+                ),
                 ("ro.build.type", "userdebug"),
                 ("ro.system.build.type", "userdebug"),
                 ("ro.vendor.build.tags", "test-keys"),
                 ("ro.build.type.extra", "userdebug"),
             ]),
         );
+        assert!(plan.warnings.is_empty());
         assert_eq!(
             assignment(&plan, "ro.build.type").map(|item| item.value.as_str()),
             Some("user")
@@ -504,6 +575,77 @@ mod tests {
             Some("release-keys")
         );
         assert!(assignment(&plan, "ro.build.type.extra").is_none());
+    }
+
+    #[test]
+    fn skips_build_markers_when_fingerprint_is_userdebug_unless_forced() {
+        let sample = dump(&[
+            (
+                "ro.build.fingerprint",
+                "lineage/dev/dev:15/AP3A/123:userdebug/test-keys",
+            ),
+            ("ro.build.type", "userdebug"),
+            ("ro.build.tags", "test-keys"),
+        ]);
+        let safe = plan(&HideConfig::default(), &sample);
+        assert!(assignment(&safe, "ro.build.type").is_none());
+        assert!(assignment(&safe, "ro.build.tags").is_none());
+        assert_eq!(safe.warnings.len(), 1);
+
+        let forced = plan(
+            &HideConfig {
+                force_build_markers: true,
+                ..HideConfig::default()
+            },
+            &sample,
+        );
+        assert!(forced.warnings.is_empty());
+        assert_eq!(
+            assignment(&forced, "ro.build.type").map(|item| item.value.as_str()),
+            Some("user")
+        );
+    }
+
+    #[test]
+    fn risky_fingerprint_breaking_props_are_not_touched() {
+        let sample = dump(&[
+            ("ro.oem_unlock_supported", "1"),
+            ("ro.crypto.state", "unencrypted"),
+            ("ro.build.selinux", "1"),
+            ("ro.boot.vbmeta.size", "18496"),
+        ]);
+        let p = plan(&HideConfig::default(), &sample);
+        assert!(assignment(&p, "ro.oem_unlock_supported").is_none());
+        assert!(assignment(&p, "ro.crypto.state").is_none());
+        assert!(assignment(&p, "ro.boot.vbmeta.size").is_none());
+        assert!(!p.deletes.contains(&"ro.build.selinux".to_owned()));
+    }
+
+    #[test]
+    fn mainstream_oem_props_are_covered_when_present() {
+        let sample = dump(&[
+            ("ro.secureboot.devicelock", "unlocked"),
+            ("ro.boot.oplus.flash.locked", "0"),
+            ("ro.vendor.boot.verifiedbootstate", "orange"),
+            ("ro.boot.em.status", "0x1"),
+        ]);
+        let p = plan(&HideConfig::default(), &sample);
+        assert_eq!(
+            assignment(&p, "ro.secureboot.devicelock").map(|i| i.value.as_str()),
+            Some("locked")
+        );
+        assert_eq!(
+            assignment(&p, "ro.boot.oplus.flash.locked").map(|i| i.value.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            assignment(&p, "ro.vendor.boot.verifiedbootstate").map(|i| i.value.as_str()),
+            Some("green")
+        );
+        assert_eq!(
+            assignment(&p, "ro.boot.em.status").map(|i| i.value.as_str()),
+            Some("0x0")
+        );
     }
 
     #[test]
@@ -529,10 +671,13 @@ mod tests {
     }
 
     #[test]
-    fn deletes_only_touch_existing_properties() {
-        let plan = plan(&HideConfig::default(), &dump(&[("ro.build.selinux", "1")]));
-        assert_eq!(plan.deletes, vec!["ro.build.selinux".to_owned()]);
-        assert_eq!(plan.absent_deletes, 2);
+    fn deletes_only_touch_existing_transient_properties() {
+        let plan = plan(
+            &HideConfig::default(),
+            &dump(&[("ro.boot.verifiedbooterror", "1")]),
+        );
+        assert_eq!(plan.deletes, vec!["ro.boot.verifiedbooterror".to_owned()]);
+        assert_eq!(plan.absent_deletes, 1);
     }
 
     #[test]
@@ -541,20 +686,9 @@ mod tests {
             delete: false,
             ..HideConfig::default()
         };
-        let plan = plan(&config, &dump(&[("ro.build.selinux", "1")]));
+        let plan = plan(&config, &dump(&[("ro.boot.verifiedbooterror", "1")]));
         assert!(plan.deletes.is_empty());
         assert_eq!(plan.absent_deletes, 0);
-    }
-
-    #[test]
-    fn vbmeta_size_is_never_rewritten() {
-        // 分区大小（blockdev）与 bootloader 报的 vbmeta 镜像大小语义不同，改写只会制造矛盾。
-        // Partition size and the bootloader-reported vbmeta size differ; rewriting only creates drift.
-        let plan = plan(
-            &HideConfig::default(),
-            &dump(&[("ro.boot.vbmeta.size", "18496")]),
-        );
-        assert!(assignment(&plan, "ro.boot.vbmeta.size").is_none());
     }
 
     #[test]

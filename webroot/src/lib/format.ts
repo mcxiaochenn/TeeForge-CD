@@ -31,26 +31,3 @@ export function shortFingerprint(value: string, keep = 12): string {
   if (value.length <= keep * 2) return value;
   return `${value.slice(0, keep)}…${value.slice(-keep)}`;
 }
-
-export function stageLabel(stage?: string): string {
-  switch (stage) {
-    case 'prerequisite':
-      return 'prerequisite';
-    case 'transport':
-      return 'transport';
-    case 'frame':
-      return 'frame';
-    case 'ta':
-      return 'ta';
-    case 'server':
-      return 'server';
-    case 'keybox':
-      return 'keybox';
-    case 'target':
-      return 'target';
-    case 'cli':
-      return 'cli';
-    default:
-      return stage || 'unknown';
-  }
-}

@@ -10,7 +10,9 @@ fn invalid(code: &str) -> TfError {
     TfError::staged(
         "keybox",
         code,
-        "Keybox 格式校验失败，保留旧文件 [Invalid keybox; existing files preserved]",
+        format!(
+            "Keybox 格式校验失败（{code}），保留旧文件 [Invalid keybox ({code}); existing files preserved]"
+        ),
     )
 }
 
@@ -138,7 +140,7 @@ pub(crate) fn validate(data: &[u8]) -> Result<()> {
             };
             let (label, bytes) = pem(one(key, "PrivateKey")?, &labels)?;
             if label == "PRIVATE KEY" {
-                let info = p256::pkcs8::PrivateKeyInfo::from_der(&bytes)
+                let info = pkcs8::PrivateKeyInfo::from_der(&bytes)
                     .map_err(|_| invalid("private_key_der"))?;
                 let expected = if rsa {
                     "1.2.840.113549.1.1.1"

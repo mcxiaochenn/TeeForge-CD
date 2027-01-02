@@ -191,6 +191,15 @@ pub(crate) const PROBES: [(&str, CallOptions); 8] = [
     ),
 ];
 
+/// 按名称查找探测变体索引与参数，供 `--rkp-issue` 配置或自动回退复用。
+pub(crate) fn find_variant(name: &str) -> Option<(usize, &'static str, CallOptions)> {
+    PROBES
+        .iter()
+        .enumerate()
+        .find(|(_, (label, _))| label.eq_ignore_ascii_case(name.trim()))
+        .map(|(index, (label, options))| (index, *label, *options))
+}
+
 /// 按变体把命令头与 payload 重新封装成实际发送的字节。
 #[cfg_attr(
     not(all(target_os = "android", target_arch = "aarch64")),
@@ -327,7 +336,7 @@ mod imp {
 
         fn call(&mut self, request: &[u8], options: CallOptions) -> Result<CallResult> {
             let mut request = frame_request(request, options.frame)?;
-            let capacity = options.buffer_len.min(BUFFER_SIZE).max(16);
+            let capacity = options.buffer_len.clamp(16, BUFFER_SIZE);
             let mut response = vec![0u8; capacity];
             match options.buffer {
                 BufferInit::Sentinel => {
@@ -365,13 +374,24 @@ mod imp {
             })
         }
 
-        fn request(&mut self, request: &[u8]) -> Result<RawFrame> {
-            let result = self.call(request, CallOptions::default())?;
+        fn request_with(&mut self, request: &[u8], options: CallOptions) -> Result<RawFrame> {
+            let result = self.call(request, options)?;
             if result.status != 0 {
                 return Err(crate::rkp::explain::status_error(result.status));
             }
-            // 哨兵仍在说明厂商完全没有写入；此时直接报 ABI 问题，比让上层猜帧格式准确。
-            if result.response.starts_with(&i32::MIN.to_le_bytes()) {
+            // 按对应缓冲区初始化模式检测厂商是否完全未写入。
+            // Detect untouched response buffers according to the selected initialization mode.
+            let unwritten = match options.buffer {
+                BufferInit::Sentinel => result.response.starts_with(&i32::MIN.to_le_bytes()),
+                BufferInit::Zero => super::written_len(&result.response) == 0,
+                BufferInit::Capacity => {
+                    let cap = u32::try_from(result.response.len())
+                        .unwrap_or(u32::MAX)
+                        .to_le_bytes();
+                    super::written_len(&result.response) <= 4 && result.response.starts_with(&cap)
+                }
+            };
+            if unwritten {
                 return Err(TfError::staged(
                     "frame",
                     "abi",
@@ -399,9 +419,8 @@ mod imp {
         }
     }
 
-    pub(super) fn request(bytes: &[u8]) -> Result<RawFrame> {
-        let options = CallOptions::default();
-        Session::open(options.level, options.object_size)?.request(bytes)
+    pub(super) fn request_with(bytes: &[u8], options: CallOptions) -> Result<RawFrame> {
+        Session::open(options.level, options.object_size)?.request_with(bytes, options)
     }
 
     pub(super) fn probe(bytes: &[u8], options: CallOptions) -> Result<CallResult> {
@@ -414,7 +433,7 @@ mod imp {
     use crate::error::{Result, TfError};
     use crate::rkp::ta::{CallOptions, CallResult, RawFrame};
 
-    pub(super) fn request(_bytes: &[u8]) -> Result<RawFrame> {
+    pub(super) fn request_with(_bytes: &[u8], _options: CallOptions) -> Result<RawFrame> {
         Err(TfError::staged(
             "prerequisite",
             "arch",
@@ -431,8 +450,8 @@ mod imp {
     }
 }
 
-pub(crate) fn request(bytes: &[u8]) -> Result<RawFrame> {
-    imp::request(bytes)
+pub(crate) fn request_with(bytes: &[u8], options: CallOptions) -> Result<RawFrame> {
+    imp::request_with(bytes, options)
 }
 
 /// 用指定参数执行一次调用，不做状态判定。

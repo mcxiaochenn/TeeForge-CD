@@ -1,5 +1,19 @@
 # 可复用踩坑记录
 
+## 2027-01-02：`--rootdetect` 写盘副作用、`RkpPage` 错误码短路与 `dump_resetprop` 回退格式错配
+
+- 范围：`module/customize.sh` + `crates/teeforge/src/cli.rs`、`webroot/src/pages/RkpPage.vue`、`crates/teeforge-hide/src/resetprop.rs`。
+- 现象与根因：
+  1. **全新安装必报“无配置文件，清除目录”**：`customize.sh` 在检查 `-d /data/adb/teeforge` 之前先执行 `teeforge --rootdetect`，后者默认向 `/data/adb/teeforge/sys.conf` 落盘并 `create_dir_all`，导致每次全新安装都触发已有目录分支并删目录重建。
+  2. **RKP 全部 13 条 TA 错误码解释失效**：`explain.rs` 对所有 TA 错误码统一附加 `.with_hint("rkp.ta.status")`，而 `RkpPage.vue` 先判断 `hint` 再查 `rkp.code.<code>`，导致全部 `rkp.code.*` 永远被短路；同时 3 个 Rust `with_hint` 在三语字典中断链。
+  3. **`teeforge-hide::dump_resetprop()` 回退必失败**：标准 Magisk/KernelSU/APatch `resetprop` 无参输出为 `[k]: [v]`，但 `dump_resetprop()` 只按 `k=v` 解析，`getprop` 失败后回退必定解析为空；且 `xtask` 覆盖 `NPM_CONFIG_CACHE` 导致 CI npm 缓存完全失效。
+- 正确处理：
+  1. 新增 `--rootdetect --no-save` 供安装脚本只读探测；无参数执行 `teeforge` 也保持零写副作用。
+  2. `RkpPage.vue` 改为优先查 `rkp.code.<code>` 再回退 `hint`；补齐 3 个缺失 `hint` 键，并在 Rust 单测中增加 `with_hint()` ↔ 三语字典键/占位符一致性与零死键门禁。
+  3. `dump_resetprop()` 同时兼容 `[k]: [v]`（含跨行值）与 `k=v`，并为所有属性命令加超时保护与 `-n` 能力缓存（`persist.*` 绝不回退为不带 `-n`）；`xtask` 仅在非 CI 且未设置 `NPM_CONFIG_CACHE` 时指定本地缓存目录。
+- 防止复发：审查安装流程时走通全新/升级完整执行流并检查每步副作用；跨层错误码/i18n 键用自动化单测锁死；所有回退链路必须用真实格式样例单测覆盖。
+- 状态：已修复（本轮自动化验证通过，待真机实测）。
+
 ## 2026-11-21：上游删除可选状态文件，Keybox Sync 确定性 404
 
 - 范围：`.github/workflows/keybox-sync.yml` 的 Keybox Sync 定时任务。

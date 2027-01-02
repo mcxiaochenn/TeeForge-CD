@@ -7,10 +7,10 @@ import AppButton from '../components/ui/AppButton.vue';
 import AppIcon from '../components/ui/AppIcon.vue';
 import AppSheet from '../components/ui/AppSheet.vue';
 import EmptyState from '../components/ui/EmptyState.vue';
-import { api, type TargetList } from '../lib/api';
+import { ApiError, api, formatApiError, type TargetList } from '../lib/api';
 import { t } from '../lib/i18n';
 import { appLabels, iconUrl } from '../lib/ksu';
-import { loadSession, session } from '../state/session';
+import { loadSession } from '../state/session';
 
 const list = ref<TargetList | null>(null);
 const labels = ref<Record<string, string>>({});
@@ -21,6 +21,8 @@ const query = ref('');
 const selected = ref<Set<string>>(new Set());
 const confirmOpen = ref(false);
 const mode = ref<'auto' | 'manual'>('auto');
+
+const isManual = computed(() => mode.value === 'manual');
 
 const filtered = computed(() => {
   const items = list.value?.packages ?? [];
@@ -39,8 +41,12 @@ const allSelected = computed(
 );
 
 const backendNames = computed(() => {
+  const details = list.value?.backend_details;
+  if (details && details.length > 0) {
+    return details.filter((item) => item.status === 'ready').map((item) => item.display_name);
+  }
   const map: Record<string, string> = {
-    tricky: 'Tricky Store',
+    tricky: 'Tricky Store / TEESimulator-RS',
     teesim: 'TEESimulator',
     omk: 'Oh My Keymint',
   };
@@ -53,6 +59,7 @@ function hideIcon(event: Event) {
 }
 
 function toggle(name: string) {
+  if (!isManual.value || busy.value) return;
   const next = new Set(selected.value);
   if (next.has(name)) next.delete(name);
   else next.add(name);
@@ -60,6 +67,7 @@ function toggle(name: string) {
 }
 
 function toggleAll() {
+  if (!isManual.value || busy.value) return;
   const next = new Set(selected.value);
   if (allSelected.value) {
     for (const item of filtered.value) next.delete(item.name);
@@ -80,7 +88,7 @@ async function load() {
     const names = data.packages.map((item) => item.name);
     labels.value = await appLabels(names);
   } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : String(failure);
+    error.value = formatApiError(failure);
   } finally {
     loading.value = false;
   }
@@ -92,11 +100,22 @@ async function switchMode(next: string) {
   error.value = '';
   try {
     if (next === 'manual') {
-      // 进入手动模式以"当前全量"为基线，避免空集合直接清空目标列表。
-      const names = (list.value?.packages ?? []).map((item) => item.name);
-      await api.targetApply(names);
-      mode.value = 'manual';
-      selected.value = new Set(names);
+      // 优先尝试恢复已保存的 target-selection.json，避免从 auto 切回 manual 时覆写历史选择；
+      // 仅在首次切换且 selection_missing 时以全量已安装应用作为初始基线。
+      try {
+        await api.targetMode('manual');
+        mode.value = 'manual';
+        await load();
+      } catch (failure) {
+        if (failure instanceof ApiError && failure.code === 'selection_missing') {
+          const names = (list.value?.packages ?? []).map((item) => item.name);
+          await api.targetApply(names);
+          mode.value = 'manual';
+          selected.value = new Set(names);
+        } else {
+          throw failure;
+        }
+      }
     } else {
       await api.targetMode('auto');
       mode.value = 'auto';
@@ -104,23 +123,36 @@ async function switchMode(next: string) {
     }
     await loadSession(true);
   } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : String(failure);
+    error.value = formatApiError(failure);
   } finally {
     busy.value = false;
   }
 }
 
 async function apply() {
+  if (!isManual.value || busy.value) return;
   busy.value = true;
   error.value = '';
   try {
-    await api.targetApply([...selected.value]);
+    const chosen = [...selected.value];
+    await api.targetApply(chosen);
     confirmOpen.value = false;
     mode.value = 'manual';
+    if (list.value) {
+      list.value = {
+        ...list.value,
+        mode: 'manual',
+        packages: list.value.packages.map((item) => ({
+          ...item,
+          selected: selected.value.has(item.name),
+        })),
+        counts: { ...list.value.counts, selected: chosen.length },
+      };
+    }
     await loadSession(true);
-    await load();
   } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : String(failure);
+    confirmOpen.value = false;
+    error.value = formatApiError(failure);
   } finally {
     busy.value = false;
   }
@@ -136,8 +168,8 @@ onMounted(load);
         :model-value="mode"
         :label="t('target.mode.label')"
         :options="[
-          { value: 'auto', label: t('target.mode.auto') },
-          { value: 'manual', label: t('target.mode.manual') },
+          { value: 'auto', label: t('target.mode.auto'), disabled: busy },
+          { value: 'manual', label: t('target.mode.manual'), disabled: busy },
         ]"
         @update:model-value="switchMode"
       />
@@ -156,7 +188,7 @@ onMounted(load);
           class="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-faint"
         />
       </label>
-      <AppButton variant="tonal" size="sm" @click="toggleAll">
+      <AppButton variant="tonal" size="sm" :disabled="!isManual || busy" @click="toggleAll">
         {{ allSelected ? t('common.clear') : t('common.selectAll') }}
       </AppButton>
     </div>
@@ -192,11 +224,15 @@ onMounted(load);
 
     <ul v-else class="divide-y divide-line overflow-hidden rounded-card border border-line bg-surface">
       <li v-for="item in filtered" :key="item.name">
-        <label class="flex cursor-pointer items-center gap-3 px-3 py-2.5 tap hover:bg-sunken">
+        <label
+          class="flex items-center gap-3 px-3 py-2.5 tap"
+          :class="isManual ? 'cursor-pointer hover:bg-sunken' : 'cursor-default opacity-80'"
+        >
           <input
             type="checkbox"
             class="peer sr-only"
             :checked="selected.has(item.name)"
+            :disabled="!isManual || busy"
             @change="toggle(item.name)"
           />
           <span
@@ -238,7 +274,7 @@ onMounted(load);
         {{ t('target.selected', { n: selectedCount }) }}
         <span class="text-faint">/ {{ list?.counts.installed ?? 0 }}</span>
       </span>
-      <AppButton size="md" :disabled="mode !== 'manual' || busy" :loading="busy" @click="confirmOpen = true">
+      <AppButton size="md" :disabled="!isManual || busy" :loading="busy" @click="confirmOpen = true">
         {{ t('common.apply') }}
       </AppButton>
     </div>

@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
+import { t } from '../../lib/i18n';
 import AppIcon from './AppIcon.vue';
+
+let sheetSeq = 0;
+const titleId = `tf-sheet-title-${++sheetSeq}`;
 
 const props = defineProps<{ open: boolean; title?: string; subtitle?: string }>();
 const emit = defineEmits<{ (event: 'update:open', value: boolean): void }>();
 
 const panel = ref<HTMLElement | null>(null);
+let previouslyFocused: HTMLElement | null = null;
 
 function close() {
   emit('update:open', false);
@@ -18,9 +23,16 @@ function onKeydown(event: KeyboardEvent) {
 
 watch(
   () => props.open,
-  (open) => {
+  async (open) => {
     document.body.style.overflow = open ? 'hidden' : '';
-    if (open) panel.value?.focus();
+    if (open) {
+      previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      await nextTick();
+      panel.value?.focus();
+    } else if (previouslyFocused) {
+      previouslyFocused.focus();
+      previouslyFocused = null;
+    }
   },
 );
 
@@ -44,12 +56,13 @@ onBeforeUnmount(() => {
           tabindex="-1"
           role="dialog"
           aria-modal="true"
+          :aria-labelledby="props.title ? titleId : undefined"
           class="sheet-panel flex w-full max-w-[560px] flex-col overflow-hidden rounded-t-sheet bg-surface shadow-sheet outline-none sm:rounded-sheet"
         >
           <div class="mx-auto mt-2.5 h-1 w-9 rounded-full bg-line-strong sm:hidden" aria-hidden="true" />
           <header class="flex items-start gap-3 px-5 pb-2 pt-3">
             <div class="min-w-0 flex-1">
-              <h2 class="text-[17px] font-bold leading-6">{{ props.title }}</h2>
+              <h2 :id="titleId" class="text-[17px] font-bold leading-6">{{ props.title }}</h2>
               <p v-if="props.subtitle" class="mt-0.5 truncate font-mono text-xs text-faint">
                 {{ props.subtitle }}
               </p>
@@ -57,7 +70,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="-mr-1 grid h-9 w-9 place-items-center rounded-full text-muted tap hover:bg-surface-alt hover:text-fg"
-              aria-label="close"
+              :aria-label="t('common.close')"
               @click="close"
             >
               <AppIcon name="close" :size="18" />

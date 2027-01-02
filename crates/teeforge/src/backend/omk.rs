@@ -1,9 +1,81 @@
+//! Oh My Keymint (OMK) 后端适配 [Oh My Keymint adapter]
+//!
+//! 严格遵守安全边界：运行时不重新发现 OMK 模块，仅依据安装期固化在 `sys.conf` 的
+//! `omk_enabled`；只更新受管 `scoop` 区块，保留 UID/GID/mode/SELinux 元数据且不接管 Keybox。
+
+use crate::backend::{
+    BackendAdapter, BackendCapabilities, BackendDescriptor, BackendId, BackendStatus, BackupPolicy,
+    DisableReason, WritePolicy,
+};
+use crate::config::Config;
 use crate::error::{Result, TfError};
+use crate::target::PackageRecord;
 use std::collections::BTreeSet;
+use std::fs;
 use std::ops::Range;
 
 const BEGIN: &str = "# BEGIN TeeForge-CD managed scoop";
 const END: &str = "# END TeeForge-CD managed scoop";
+
+pub(crate) struct OmkAdapter;
+
+pub(crate) static ADAPTER: OmkAdapter = OmkAdapter;
+
+static DESCRIPTOR: BackendDescriptor = BackendDescriptor {
+    id: BackendId::Omk,
+    slug: "omk",
+    display_name: "Oh My Keymint",
+    scope_file_label: "injector.toml",
+    capabilities: BackendCapabilities {
+        target_scope: true,
+        keybox: false,
+    },
+    scope_write_policy: WritePolicy::PreserveMetadata,
+    scope_backup_policy: BackupPolicy::TeeforgeBak,
+    allow_create_scope_file: false,
+};
+
+impl BackendAdapter for OmkAdapter {
+    fn descriptor(&self) -> &'static BackendDescriptor {
+        &DESCRIPTOR
+    }
+
+    fn probe_scope(&self, config: &Config) -> BackendStatus {
+        if !config.omk_enabled {
+            return BackendStatus::Disabled {
+                reason: DisableReason::ConfigOff,
+            };
+        }
+        match fs::symlink_metadata(&config.omk_injector_config) {
+            Ok(metadata) if metadata.is_file() => BackendStatus::Ready {
+                path: config.omk_injector_config.clone(),
+                file_exists: true,
+            },
+            Ok(_) => BackendStatus::Broken {
+                path: config.omk_injector_config.clone(),
+                reason: "OMK 配置文件必须是普通文件，不能是符号链接或目录 [OMK config must be a regular file]".to_owned(),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                BackendStatus::Uninitialized {
+                    expected_path: config.omk_injector_config.clone(),
+                    hint: "OMK 配置尚不存在，已跳过；请先完成 OMK 启动 [OMK config missing; skipped; initialize OMK first]",
+                }
+            }
+            Err(error) => BackendStatus::Broken {
+                path: config.omk_injector_config.clone(),
+                reason: error.to_string(),
+            },
+        }
+    }
+
+    fn render_scope(&self, current: &str, packages: &[PackageRecord]) -> Result<String> {
+        let names = packages
+            .iter()
+            .map(|package| package.name.clone())
+            .collect::<Vec<_>>();
+        render(current, &names)
+    }
+}
 
 fn invalid(reason: &str) -> TfError {
     TfError::new(format!(

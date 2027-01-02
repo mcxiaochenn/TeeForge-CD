@@ -1,6 +1,8 @@
 use crate::atomic_file;
+use crate::backend::{self, BackendStatus, WritePolicy};
 use crate::config::{Config, KeyboxSource};
 use crate::error::{Result, TfError};
+use crate::lock;
 use crate::logging::{self, Level};
 use crate::process;
 use base64::Engine;
@@ -14,7 +16,32 @@ use std::process::Command;
 use std::time::Duration;
 
 const MAX_DOWNLOAD: usize = 2 * 1024 * 1024;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug)]
+enum DownloadError {
+    /// 服务端明确返回 HTTP 404（当月槽位尚未发布）：不换工具，仅回退上月。
+    NotFound(TfError),
+    /// 本地不存在该下载工具：立即跳过尝试下一个工具。
+    ToolMissing(TfError),
+    /// 网络不可达 / 超时 / 非 404 错误：不跨月盲目级联重试。
+    Transport(TfError),
+}
+
+impl DownloadError {
+    fn into_error(self) -> TfError {
+        match self {
+            Self::NotFound(e) | Self::ToolMissing(e) | Self::Transport(e) => e,
+        }
+    }
+
+    #[cfg(test)]
+    fn as_error(&self) -> &TfError {
+        match self {
+            Self::NotFound(e) | Self::ToolMissing(e) | Self::Transport(e) => e,
+        }
+    }
+}
 
 fn without_ascii_whitespace(data: &[u8]) -> Cow<'_, [u8]> {
     if data.iter().any(u8::is_ascii_whitespace) {
@@ -69,10 +96,11 @@ fn endpoints() -> Result<(String, String)> {
     Ok((cdn, public_key))
 }
 
+/// 零 fork 计算当前年月 `YYYY-MM`（本地时区，失败回落 UTC）。
+/// Zero-fork `YYYY-MM` computation from system clock.
 fn current_month() -> Result<String> {
-    let output = process::output("date", ["+%Y-%m"])?;
-    let month = process::stdout_text(output, "无法读取系统月份 [Unable to read system month]")?;
-    validate_month(month.trim())
+    let month = logging::format_year_month(logging::now());
+    validate_month(&month)
 }
 
 fn validate_month(value: &str) -> Result<String> {
@@ -92,8 +120,8 @@ fn validate_month(value: &str) -> Result<String> {
 }
 
 /// 远程槽位按月轮换；设备本地月份可能早于发布方（UTC + CI 延迟），
-/// 因此允许回退到最近已发布的月份。[Remote slots rotate monthly; fall back when
-/// the device month is ahead of the published month.]
+/// 因此仅在收到 HTTP 404 时允许回退到最近已发布的月份。
+/// Remote slots rotate monthly; fall back to earlier months only on HTTP 404.
 const REMOTE_MONTH_CANDIDATES: u8 = 3;
 
 fn candidate_months(current: &str) -> Result<Vec<String>> {
@@ -147,7 +175,109 @@ pub(crate) fn read_limited(mut reader: impl Read) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn try_download(program: &Path, args: &[&str], url: &str) -> Result<Vec<u8>> {
+fn stderr_indicates_404(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("404 not found")
+        || lower.contains("error 404")
+        || lower.contains("http/1.0 404")
+        || lower.contains("http/1.1 404")
+        || lower.contains("http/2 404")
+        || lower.contains("returned error: 404")
+}
+
+fn try_download_curl(url: &str) -> std::result::Result<Vec<u8>, DownloadError> {
+    let mut command = Command::new("curl");
+    let max_size = MAX_DOWNLOAD.to_string();
+    command
+        .args([
+            "-sSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "20",
+            "--max-filesize",
+            &max_size,
+            "-w",
+            "\n%{http_code}",
+        ])
+        .arg(url);
+    let output = process::run_bounded(
+        command,
+        "curl",
+        DOWNLOAD_TIMEOUT + Duration::from_secs(5),
+        MAX_DOWNLOAD + 16,
+        "下载 Keybox [Download keybox]",
+    )
+    .map_err(|error| {
+        if error.to_string().contains("无法启动 curl") {
+            DownloadError::ToolMissing(error)
+        } else {
+            DownloadError::Transport(error)
+        }
+    })?;
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(128);
+        let stderr = process::stderr_summary_bounded(&output.stderr, 200);
+        let detail = if stderr.is_empty() {
+            String::new()
+        } else {
+            format!(": {stderr}")
+        };
+        return Err(DownloadError::Transport(TfError::new(format!(
+            "curl 退出码 {code} [curl exit code {code}]{detail}"
+        ))));
+    }
+    // 解析末尾 `\n<http_code>` 行，精确区分 404 与其他 HTTP 状态。
+    // Parse trailing `\n<http_code>` line to separate HTTP 404 from transport failures.
+    let split = output
+        .stdout
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .ok_or_else(|| {
+            DownloadError::Transport(TfError::new(
+                "curl 输出缺少状态码 [curl output missing HTTP status]",
+            ))
+        })?;
+    let body = &output.stdout[..split];
+    let status_text = String::from_utf8_lossy(&output.stdout[split + 1..]);
+    let status = status_text.trim().parse::<u16>().map_err(|_| {
+        DownloadError::Transport(TfError::new(format!(
+            "curl 返回无效 HTTP 状态码 [invalid HTTP status]: {}",
+            status_text.trim()
+        )))
+    })?;
+    if status == 404 {
+        return Err(DownloadError::NotFound(TfError::staged(
+            "transport",
+            "http_404",
+            "远程槽位尚未发布 (HTTP 404) [Remote slot not found (HTTP 404)]",
+        )));
+    }
+    if !(200..300).contains(&status) {
+        return Err(DownloadError::Transport(TfError::staged(
+            "transport",
+            format!("http_{status}"),
+            format!("远程服务器返回 HTTP {status} [Remote server returned HTTP {status}]"),
+        )));
+    }
+    if body.is_empty() {
+        return Err(DownloadError::Transport(TfError::new(
+            "下载结果为空 [Downloaded response is empty]",
+        )));
+    }
+    if body.len() > MAX_DOWNLOAD {
+        return Err(DownloadError::Transport(TfError::new(
+            "下载结果超过 2 MiB 限制 [Downloaded response exceeds the 2 MiB limit]",
+        )));
+    }
+    Ok(body.to_vec())
+}
+
+fn try_download(
+    program: &Path,
+    args: &[&str],
+    url: &str,
+) -> std::result::Result<Vec<u8>, DownloadError> {
     try_download_bounded(program, args, url, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD)
 }
 
@@ -157,7 +287,7 @@ fn try_download_bounded(
     url: &str,
     timeout: Duration,
     limit: usize,
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, DownloadError> {
     let mut command = Command::new(program);
     command.args(args).arg(url);
     let label = program.to_string_lossy();
@@ -167,58 +297,97 @@ fn try_download_bounded(
         timeout,
         limit,
         "下载 Keybox [Download keybox]",
-    )?;
+    )
+    .map_err(|error| {
+        if error.to_string().contains("无法启动") {
+            DownloadError::ToolMissing(error)
+        } else {
+            DownloadError::Transport(error)
+        }
+    })?;
     if !output.status.success() {
         let code = output.status.code().unwrap_or(128);
         let stderr = process::stderr_summary_bounded(&output.stderr, 200);
+        if stderr_indicates_404(&stderr) {
+            return Err(DownloadError::NotFound(TfError::staged(
+                "transport",
+                "http_404",
+                "远程槽位尚未发布 (HTTP 404) [Remote slot not found (HTTP 404)]",
+            )));
+        }
         let detail = if stderr.is_empty() {
             String::new()
         } else {
             format!(": {stderr}")
         };
-        return Err(TfError::new(format!(
+        return Err(DownloadError::Transport(TfError::new(format!(
             "下载工具退出码 {code} [Downloader exit code {code}]{detail}"
-        )));
+        ))));
     }
     if output.stdout.is_empty() {
-        return Err(TfError::new("下载结果为空 [Downloaded response is empty]"));
+        return Err(DownloadError::Transport(TfError::new(
+            "下载结果为空 [Downloaded response is empty]",
+        )));
     }
     Ok(output.stdout)
 }
 
-fn download(url: &str) -> Result<Vec<u8>> {
+fn download(url: &str) -> std::result::Result<Vec<u8>, DownloadError> {
+    // 优先 curl 以拿到精确 HTTP 状态码；随后回退 wget 与管理器内置 busybox wget。
+    // Prefer curl for exact HTTP status detection, then fall back to wget / manager busybox wget.
     let mut tools: Vec<(PathBuf, Vec<&str>, &str)> = vec![
-        ("wget".into(), vec!["-q", "-T", "30", "-O", "-"], "wget"),
-        (
-            "curl".into(),
-            vec!["-fsSL", "--connect-timeout", "10", "--max-time", "30"],
-            "curl",
-        ),
+        ("curl".into(), vec![], "curl"),
+        ("wget".into(), vec!["-nv", "-T", "20", "-O", "-"], "wget"),
     ];
     for (busybox, label) in process::manager_busybox_paths() {
-        tools.push((busybox, vec!["wget", "-q", "-T", "30", "-O", "-"], label));
+        tools.push((busybox, vec!["wget", "-q", "-T", "20", "-O", "-"], label));
     }
-    download_with(tools, |program, args| try_download(program, args, url))
+    download_with(tools, |program, args| {
+        if program == Path::new("curl") && args.is_empty() {
+            try_download_curl(url)
+        } else {
+            try_download(program, args, url)
+        }
+    })
 }
 
 fn download_with(
     tools: Vec<(PathBuf, Vec<&str>, &str)>,
-    mut attempt: impl FnMut(&Path, &[&str]) -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
+    mut attempt: impl FnMut(&Path, &[&str]) -> std::result::Result<Vec<u8>, DownloadError>,
+) -> std::result::Result<Vec<u8>, DownloadError> {
     let mut errors = Vec::new();
+    let mut saw_transport = false;
     for (program, args, label) in tools {
         match attempt(&program, &args) {
             Ok(data) => {
-                logging::log(Level::Info, format!("下载工具 [Download tool]: {label}"));
+                logging::log(Level::Debug, format!("下载工具 [Download tool]: {label}"));
                 return Ok(data);
             }
-            Err(error) => errors.push(format!("{label}: {error}")),
+            // HTTP 404 表示该 URL 资源本身不存在，无需换其他工具重复请求同一 URL。
+            // HTTP 404 means the resource is absent; stop immediately without trying other tools.
+            Err(error @ DownloadError::NotFound(_)) => return Err(error),
+            Err(DownloadError::ToolMissing(error)) => {
+                logging::log(
+                    Level::Debug,
+                    format!("跳过不可用工具 [skip missing tool] {label}: {error}"),
+                );
+                errors.push(format!("{label}: {error}"));
+            }
+            Err(DownloadError::Transport(error)) => {
+                saw_transport = true;
+                errors.push(format!("{label}: {error}"));
+            }
         }
     }
-    Err(TfError::new(format!(
+    let combined = TfError::new(format!(
         "所有下载工具均失败 [All download tools failed]: {}",
         errors.join("; ")
-    )))
+    ));
+    if saw_transport {
+        Err(DownloadError::Transport(combined))
+    } else {
+        Err(DownloadError::ToolMissing(combined))
+    }
 }
 
 fn decode_hex(data: &[u8]) -> Result<Vec<u8>> {
@@ -428,8 +597,10 @@ fn install_keyboxes_options(
         selection,
         |path, bytes, private, backup| match (private, backup) {
             (true, true) => atomic_file::write_private_with_backup(path, bytes),
-            (true, false) => atomic_file::write_private(path, bytes),
-            (false, _) => atomic_file::write(path, bytes),
+            (true, false) => {
+                atomic_file::write_with_policy(path, bytes, WritePolicy::Private0600, None)
+            }
+            (false, _) => atomic_file::write_with_policy(path, bytes, WritePolicy::Standard, None),
         },
     )
 }
@@ -444,24 +615,63 @@ fn install_keybox(local: &Path, destination: &Path, decoded: &[u8]) -> Result<()
     install_keyboxes(&[local.to_path_buf(), destination.to_path_buf()], decoded).map(|_| ())
 }
 
-/// 安装结果：来源与每个目标的写入状态，供 JSON 输出使用。
+/// 单个 Keybox 写入目标明细（显式区分模块本地缓存与实际后端，保持 JSON 向后兼容）。
+/// Individual keybox destination report distinguishing local cache from real backends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyboxTargetReport {
+    pub(crate) path: PathBuf,
+    pub(crate) changed: bool,
+    /// `"cache"` | `"backend"`
+    pub(crate) role: &'static str,
+    pub(crate) backend: Option<&'static str>,
+    pub(crate) display_name: Option<&'static str>,
+}
+
+/// 安装结果：来源与每个目标的写入状态，供日志与 JSON 输出使用。
 pub(crate) struct InstallReport {
     pub(crate) source: KeyboxSource,
     pub(crate) remote_slot: Option<u8>,
-    /// (路径, 是否发生写入) [path and whether it changed]
-    pub(crate) targets: Vec<(PathBuf, bool)>,
+    pub(crate) targets: Vec<KeyboxTargetReport>,
 }
 
 pub(crate) fn fetch(config: &Config, force: bool, save: Option<&Path>) -> Result<InstallReport> {
-    logging::log(Level::Info, "开始获取 keybox [Starting keybox fetch]...");
+    let _guard = lock::acquire(&config.lock_path(), lock::DEFAULT_TIMEOUT)?;
+    let source_desc = match config.keybox_source {
+        KeyboxSource::Remote => format!(
+            "远程池槽位 {} [remote slot {}]",
+            config.keybox_remote_slot, config.keybox_remote_slot
+        ),
+        KeyboxSource::Rkp => "本机 RKP 产物 [local RKP artifacts]".to_owned(),
+    };
+    logging::log(
+        Level::Info,
+        format!("开始同步 Keybox（来源：{source_desc}）[Starting keybox sync]..."),
+    );
     let decoded = match config.keybox_source {
         KeyboxSource::Remote => remote_keybox(config.keybox_remote_slot, force)?,
         KeyboxSource::Rkp => rkp_keybox(config)?,
     };
-    let targets = install(config, &decoded, force, save)?;
+    // `decrypt` 与 `rkp_keybox` 均已完成完整格式校验，这里跳过重复校验。
+    // Both `decrypt` and `rkp_keybox` already validated the payload; skip redundant re-validation.
+    let targets = install_validated(config, &decoded, force, save)?;
+
+    let backend_summary = targets
+        .iter()
+        .filter(|target| target.role == "backend")
+        .map(|target| {
+            let name = target.display_name.or(target.backend).unwrap_or("backend");
+            let state = if target.changed {
+                "已更新 [updated]"
+            } else {
+                "已是最新 [unchanged]"
+            };
+            format!("{name}: {state}")
+        })
+        .collect::<Vec<_>>()
+        .join("；");
     logging::log(
         Level::Info,
-        "Keybox 已更新并同步 [Keybox updated and synchronized]",
+        format!("Keybox 同步完成（{source_desc}）[Keybox synced]: {backend_summary}"),
     );
     Ok(InstallReport {
         source: config.keybox_source,
@@ -509,26 +719,30 @@ fn remote_keybox(slot: u8, force: bool) -> Result<Vec<u8>> {
     let (cdn, public_key) = endpoints()?;
     let current = current_month()?;
     remote_keybox_from(&current, slot, force, |month, slot, force| {
-        let mut url = format!("{cdn}{}", slot_filename(month, slot)?);
+        let filename = slot_filename(month, slot).map_err(DownloadError::Transport)?;
+        let mut url = format!("{cdn}{filename}");
         if force {
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| TfError::new("系统时间无效 [Invalid system time]"))?
+                .map_err(|_| {
+                    DownloadError::Transport(TfError::new("系统时间无效 [Invalid system time]"))
+                })?
                 .as_nanos();
             url.push_str(&format!("?refresh={nonce}"));
         }
         let encrypted = download(&url)?;
-        decrypt(&encrypted, &public_key)
+        decrypt(&encrypted, &public_key).map_err(DownloadError::Transport)
     })
 }
 
-/// 依次尝试当前月及前两个月，只有全部失败才报错。
-/// Try the current month then the previous ones; only report after all fail.
+/// 依次尝试当前月及前两个月：仅在 HTTP 404（当月未发布）时回退上月，
+/// 网络/传输错误直接中止，避免断网时跨月与多下载器级联阻塞。
+/// Fall back across months only on HTTP 404; fail fast on transport errors to avoid cascading timeouts.
 fn remote_keybox_from(
     current: &str,
     slot: u8,
     force: bool,
-    mut fetch: impl FnMut(&str, u8, bool) -> Result<Vec<u8>>,
+    mut fetch: impl FnMut(&str, u8, bool) -> std::result::Result<Vec<u8>, DownloadError>,
 ) -> Result<Vec<u8>> {
     let mut errors = Vec::new();
     for month in candidate_months(current)? {
@@ -544,7 +758,19 @@ fn remote_keybox_from(
                 }
                 return Ok(data);
             }
-            Err(error) => errors.push(format!("{month}: {error}")),
+            Err(DownloadError::NotFound(error)) => {
+                errors.push(format!("{month}: {error}"));
+            }
+            Err(other) => {
+                let error = other.into_error();
+                if errors.is_empty() {
+                    return Err(TfError::new(format!(
+                        "远程 Keybox 获取失败 [Remote keybox fetch failed] ({month}): {error}"
+                    )));
+                }
+                errors.push(format!("{month}: {error}"));
+                break;
+            }
         }
     }
     Err(TfError::new(format!(
@@ -553,44 +779,84 @@ fn remote_keybox_from(
     )))
 }
 
+#[cfg(test)]
 fn install(
     config: &Config,
     decoded: &[u8],
     force: bool,
     save: Option<&Path>,
-) -> Result<Vec<(PathBuf, bool)>> {
+) -> Result<Vec<KeyboxTargetReport>> {
     crate::keybox_format::validate(decoded)?;
-    let mut destinations = Vec::new();
-    if config
-        .target_txt
-        .parent()
-        .is_some_and(|parent| parent.is_dir())
-    {
-        destinations.push(config.target_txt.parent().unwrap().join("keybox.xml"));
-    }
-    if config.teesim_config.is_file() {
-        if let Some(parent) = config.teesim_config.parent() {
-            destinations.push(parent.join("keybox.xml"));
+    install_validated(config, decoded, force, save)
+}
+
+fn install_validated(
+    config: &Config,
+    decoded: &[u8],
+    force: bool,
+    save: Option<&Path>,
+) -> Result<Vec<KeyboxTargetReport>> {
+    let mut planned: Vec<(
+        PathBuf,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    )> = Vec::new();
+    for &adapter in backend::all() {
+        let descriptor = adapter.descriptor();
+        let Some(status) = adapter.probe_keybox(config) else {
+            continue;
+        };
+        match status {
+            BackendStatus::Ready { path, .. } => {
+                if !planned.iter().any(|(existing, ..)| existing == &path) {
+                    planned.push((
+                        path,
+                        "backend",
+                        Some(descriptor.slug),
+                        Some(descriptor.display_name),
+                    ));
+                }
+            }
+            BackendStatus::Broken { path, reason } => {
+                return Err(TfError::new(format!(
+                    "{} Keybox 目标异常，中止安装 [{} keybox target broken]: {}: {reason}",
+                    descriptor.display_name,
+                    descriptor.display_name,
+                    path.display()
+                )));
+            }
+            BackendStatus::NotInstalled
+            | BackendStatus::Disabled { .. }
+            | BackendStatus::Uninitialized { .. } => {}
         }
     }
-    destinations.sort();
-    destinations.dedup();
-    if destinations.is_empty() {
+    if planned.is_empty() {
         return Err(TfError::new(
             "未发现兼容目标目录，保留现有 Keybox [No compatible target directory found; existing Keybox preserved]",
         ));
     }
     fs::create_dir_all(&config.keybox_dir)?;
     let local = config.keybox_dir.join("keybox.xml");
-    destinations.insert(0, local);
-    destinations.sort();
-    destinations.dedup();
-    install_keyboxes_options(
-        &destinations,
-        decoded,
-        force,
-        save.map(|path| (path, config)),
-    )
+    if !planned.iter().any(|(existing, ..)| existing == &local) {
+        planned.insert(0, (local, "cache", None, None));
+    }
+    let paths: Vec<PathBuf> = planned.iter().map(|(path, ..)| path.clone()).collect();
+    let written =
+        install_keyboxes_options(&paths, decoded, force, save.map(|path| (path, config)))?;
+    Ok(planned
+        .into_iter()
+        .zip(written)
+        .map(
+            |((path, role, backend, display_name), (_, changed))| KeyboxTargetReport {
+                path,
+                changed,
+                role,
+                backend,
+                display_name,
+            },
+        )
+        .collect())
 }
 
 #[cfg(test)]
@@ -627,12 +893,12 @@ mod tests {
     }
 
     #[test]
-    fn remote_fetch_falls_back_to_the_last_published_month() {
+    fn remote_fetch_falls_back_to_the_last_published_month_on_404() {
         let requested = std::cell::RefCell::new(Vec::new());
         let data = remote_keybox_from("2026-11", 2, false, |month, slot, _| {
             requested.borrow_mut().push((month.to_owned(), slot));
             if month == "2026-11" {
-                Err(TfError::new("404"))
+                Err(DownloadError::NotFound(TfError::new("404")))
             } else {
                 Ok(b"payload".to_vec())
             }
@@ -646,15 +912,58 @@ mod tests {
     }
 
     #[test]
-    fn remote_fetch_reports_every_attempted_month() {
+    fn remote_fetch_stops_immediately_on_transport_error_without_cascading_months() {
+        let requested = std::cell::RefCell::new(Vec::new());
+        let err = remote_keybox_from("2026-11", 1, false, |month, _, _| {
+            requested.borrow_mut().push(month.to_owned());
+            Err(DownloadError::Transport(TfError::new(
+                "network unreachable",
+            )))
+        })
+        .expect_err("transport error must not cascade across months");
+        assert_eq!(requested.borrow().as_slice(), ["2026-11"]);
+        assert!(err.to_string().contains("network unreachable"));
+    }
+
+    #[test]
+    fn remote_fetch_reports_every_attempted_month_on_all_404() {
         let error = remote_keybox_from("2026-02", 1, false, |month, _, _| {
-            Err(TfError::new(format!("missing {month}")))
+            Err(DownloadError::NotFound(TfError::new(format!(
+                "missing {month}"
+            ))))
         })
         .expect_err("no published month available");
         let message = error.to_string();
         for month in ["2026-02", "2026-01", "2025-12"] {
             assert!(message.contains(month), "{message}");
         }
+    }
+
+    #[test]
+    fn downloader_stops_on_404_without_trying_remaining_tools() {
+        let tools = vec![
+            (PathBuf::from("first"), vec!["-q"], "first"),
+            (PathBuf::from("second"), vec!["-q"], "second"),
+        ];
+        let mut attempts = 0;
+        let err = download_with(tools, |_, _| {
+            attempts += 1;
+            Err(DownloadError::NotFound(TfError::new("404")))
+        })
+        .expect_err("404 must short-circuit tool fallback");
+        assert_eq!(attempts, 1);
+        assert!(matches!(err, DownloadError::NotFound(_)));
+    }
+
+    #[test]
+    fn detects_404_from_wget_and_busybox_stderr() {
+        assert!(stderr_indicates_404(
+            "wget: server returned error: HTTP/1.1 404 Not Found"
+        ));
+        assert!(stderr_indicates_404(
+            "2026-11-01 00:00:00 ERROR 404: Not Found."
+        ));
+        assert!(!stderr_indicates_404("wget: bad address 'example.invalid'"));
     }
 
     fn directory(label: &str) -> PathBuf {
@@ -825,9 +1134,13 @@ mod tests {
             let config_path = dir.join("config.conf");
             let report = install(&config, &decoded, false, Some(&config_path)).unwrap();
             assert_eq!(report.len(), 2);
-            for (path, changed) in report {
-                assert!(changed);
-                assert!(fs::read(path).unwrap() == xml.as_bytes());
+            assert_eq!(report[0].role, "cache");
+            assert_eq!(report[0].backend, None);
+            assert_eq!(report[1].role, "backend");
+            assert_eq!(report[1].backend, Some("tricky"));
+            for item in report {
+                assert!(item.changed);
+                assert!(fs::read(item.path).unwrap() == xml.as_bytes());
             }
             assert_eq!(Config::load(&config_path).keybox_remote_slot, slot);
         }
@@ -870,7 +1183,7 @@ mod tests {
         let result = download_with(tools, |program, _| {
             attempts += 1;
             if program == Path::new("first") {
-                Err(TfError::new("mock failure"))
+                Err(DownloadError::Transport(TfError::new("mock failure")))
             } else {
                 Ok(b"payload".to_vec())
             }
@@ -1007,7 +1320,7 @@ mod tests {
         std::fs::write(directory.join("keybox.xml"), b"<html/>").expect("write bad artifact");
         let error = rkp_keybox(&config).expect_err("invalid artifact must fail");
         assert_eq!(error.code(), Some("rkp_invalid"));
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[cfg(unix)]
@@ -1039,6 +1352,7 @@ mod tests {
             16,
         )
         .expect_err("oversized download must fail")
+        .as_error()
         .to_string();
         assert!(oversized.contains("输出超过限制"), "{oversized}");
         assert!(!oversized.contains("退出码 128"), "{oversized}");
@@ -1051,6 +1365,7 @@ mod tests {
             1024,
         )
         .expect_err("hung download must time out")
+        .as_error()
         .to_string();
         assert!(timed_out.contains("执行超时"), "{timed_out}");
     }

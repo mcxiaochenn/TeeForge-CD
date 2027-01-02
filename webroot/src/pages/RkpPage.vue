@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
+import { useRouter } from 'vue-router';
 
 import SectionCard from '../components/layout/SectionCard.vue';
 import AppBadge from '../components/ui/AppBadge.vue';
@@ -7,11 +8,12 @@ import AppBusyOverlay from '../components/ui/AppBusyOverlay.vue';
 import AppButton from '../components/ui/AppButton.vue';
 import AppIcon from '../components/ui/AppIcon.vue';
 import AppSheet from '../components/ui/AppSheet.vue';
-import { ApiError, api, type RkpArtifacts, type RkpStatus } from '../lib/api';
+import { ApiError, api, formatApiError, type RkpArtifacts, type RkpStatus } from '../lib/api';
 import { formatBytes, formatUnix, shortFingerprint } from '../lib/format';
 import { hasKey, t } from '../lib/i18n';
 import { loadSession } from '../state/session';
 
+const router = useRouter();
 const status = ref<RkpStatus | null>(null);
 const artifacts = ref<RkpArtifacts | null>(null);
 const loading = ref(true);
@@ -23,6 +25,7 @@ const confirmOpen = ref(false);
 const deleteOpen = ref(false);
 const succeeded = ref('');
 const busyLabel = ref('');
+const copiedDiag = ref(false);
 
 const supported = computed(() => status.value?.supported ?? false);
 
@@ -48,16 +51,38 @@ const meta = computed(() => artifacts.value?.meta ?? null);
 const createdAt = computed(() => formatUnix(Number(meta.value?.created_at ?? 0)));
 const certificates = computed(() => Number(meta.value?.certificates ?? 0));
 const deviceId = computed(() => String(meta.value?.device_id ?? ''));
+const validity = computed(() => {
+  const direct = artifacts.value?.validity ?? status.value?.artifacts.validity;
+  if (direct && direct.not_after > 0) return direct;
+  const notAfter = Number(meta.value?.not_after ?? 0);
+  if (notAfter > 0) {
+    return {
+      not_before: Number(meta.value?.not_before ?? 0),
+      not_after: notAfter,
+      expired: Boolean(meta.value?.expired ?? Date.now() / 1000 > notAfter),
+    };
+  }
+  return null;
+});
+const expiresAt = computed(() => formatUnix(validity.value?.not_after));
 
 const explain = computed(() => {
-  // hint 是后端给出的解释入口，优先于错误码；帧类错误没有数字码，只能走 hint。
+  // 优先匹配精准 TA 错误码（rkp.code.<code>），未命中再回退到后端 hint（如 rkp.ta.status / rkp.frame.*）。
+  const code = issueError.value?.code;
+  if (code) {
+    const key = `rkp.code.${code}`;
+    if (hasKey(key)) return t(key);
+  }
   const hint = issueError.value?.hint;
   if (hint && hasKey(hint)) return t(hint);
-  const code = issueError.value?.code;
-  if (!code) return '';
-  const key = `rkp.code.${code}`;
-  return hasKey(key) ? t(key) : '';
+  return '';
 });
+
+const showProbeTip = computed(
+  () =>
+    issueError.value?.stage === 'frame' &&
+    (issueError.value?.code === 'abi' || issueError.value?.code === 'unparsed'),
+);
 
 function blockerText(id: string, detail: string): string {
   const key = `rkp.blocker.${id}`;
@@ -66,15 +91,39 @@ function blockerText(id: string, detail: string): string {
 
 function toApiError(error: unknown): ApiError {
   if (error instanceof ApiError) return error;
-  return new ApiError({ message: error instanceof Error ? error.message : String(error) });
+  return new ApiError({ message: formatApiError(error) });
+}
+
+async function copyDiagnostics() {
+  if (!issueError.value) return;
+  const payload = {
+    stage: issueError.value.stage ?? 'unknown',
+    code: issueError.value.code ?? null,
+    message: issueError.value.message,
+    platform: status.value?.platform ?? null,
+    soc: status.value?.soc ? { state: status.value.soc.state, model: status.value.soc.model } : null,
+    fingerprint: status.value?.fingerprint ? shortFingerprint(status.value.fingerprint, 6) : null,
+    raw: issueError.value.raw ?? null,
+  };
+  const text = JSON.stringify(payload, null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    copiedDiag.value = true;
+    window.setTimeout(() => {
+      copiedDiag.value = false;
+    }, 2000);
+  } catch {
+    /* clipboard unavailable in restricted WebView */
+  }
 }
 
 async function load() {
   loading.value = true;
   failure.value = null;
   try {
-    status.value = await api.rkpStatus();
-    artifacts.value = await api.rkpArtifacts();
+    const [nextStatus, nextArtifacts] = await Promise.all([api.rkpStatus(), api.rkpArtifacts()]);
+    status.value = nextStatus;
+    artifacts.value = nextArtifacts;
   } catch (error) {
     failure.value = toApiError(error);
   } finally {
@@ -113,6 +162,7 @@ async function removeArtifacts() {
     await load();
     await loadSession(true);
   } catch (error) {
+    deleteOpen.value = false;
     failure.value = toApiError(error);
   } finally {
     busy.value = false;
@@ -125,8 +175,8 @@ onMounted(load);
 <template>
   <div class="flex flex-col gap-5 pt-1">
     <div class="flex items-start gap-2 rounded-card bg-warning-soft px-4 py-3 text-[11px] leading-relaxed text-warning">
-      <AppIcon name="alert" :size="15" class="mt-0.5" />
-      <span>{{ t('rkp.warning') }}</span>
+      <AppIcon name="alert" :size="15" class="mt-0.5 shrink-0" />
+      <span>{{ t('rkp.warning') }} {{ t('rkp.ecdsaNote') }}</span>
     </div>
 
     <div v-if="loading" class="flex items-center justify-center gap-2 rounded-card border border-line bg-surface py-10 text-xs text-muted">
@@ -189,14 +239,34 @@ onMounted(load);
         >{{ log }}</pre
       >
 
-      <p v-if="succeeded" class="rounded-card bg-accent-soft px-4 py-3 text-xs font-medium text-accent">
-        {{ succeeded }}
-      </p>
+      <div
+        v-if="succeeded"
+        class="flex items-center justify-between gap-3 rounded-card bg-accent-soft px-4 py-3 text-xs font-medium text-accent"
+      >
+        <span>{{ succeeded }}</span>
+        <button
+          type="button"
+          class="shrink-0 font-semibold underline underline-offset-2"
+          @click="router.push('/keybox')"
+        >
+          {{ t('rkp.issue.goKeybox') }}
+        </button>
+      </div>
 
       <section v-if="issueError" class="rounded-card border border-[var(--danger-soft)] bg-surface p-4">
-        <div class="flex items-center gap-2">
-          <AppIcon name="alert" :size="16" class="text-danger" />
-          <p class="text-sm font-semibold text-danger">{{ t('rkp.error.title') }}</p>
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <AppIcon name="alert" :size="16" class="text-danger" />
+            <p class="text-sm font-semibold text-danger">{{ t('rkp.error.title') }}</p>
+          </div>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-full bg-surface-alt px-2.5 py-1 text-[11px] font-medium text-muted hover:text-fg"
+            @click="copyDiagnostics"
+          >
+            <AppIcon name="copy" :size="12" />
+            {{ copiedDiag ? t('common.copied') : t('rkp.error.copyDiag') }}
+          </button>
         </div>
         <p class="mt-2 text-[11px] font-mono text-faint">
           {{ t('rkp.error.stage') }}: {{ issueError.stage || 'unknown' }}
@@ -205,6 +275,9 @@ onMounted(load);
         <p class="mt-2 text-[12px] leading-relaxed text-fg">{{ issueError.message }}</p>
         <p v-if="explain" class="mt-2 rounded-tile bg-warning-soft px-3 py-2 text-[11px] leading-relaxed text-warning">
           {{ explain }}
+        </p>
+        <p v-if="showProbeTip" class="mt-2 text-[11px] leading-relaxed text-muted">
+          {{ t('rkp.error.probeTip') }}
         </p>
         <details v-if="issueError.raw" class="mt-3">
           <summary class="cursor-pointer text-[11px] font-semibold text-muted">{{ t('rkp.error.raw') }}</summary>
@@ -223,6 +296,20 @@ onMounted(load);
               <dt class="text-[12px] text-muted">{{ t('rkp.artifact.created') }}</dt>
               <dd class="text-[12px] font-medium">{{ createdAt }}</dd>
             </div>
+            <div v-if="validity" class="flex items-center justify-between gap-3 py-2">
+              <dt class="text-[12px] text-muted">{{ t('rkp.artifact.validity') }}</dt>
+              <dd class="flex items-center gap-2 text-[12px] font-medium">
+                <AppBadge :tone="validity.expired ? 'error' : 'ok'">
+                  {{ validity.expired ? t('status.expired') : t('status.valid') }}
+                </AppBadge>
+              </dd>
+            </div>
+            <div v-if="validity" class="flex items-center justify-between gap-3 py-2">
+              <dt class="text-[12px] text-muted">{{ t('rkp.artifact.expires') }}</dt>
+              <dd class="text-[12px] font-medium" :class="validity.expired ? 'text-danger' : ''">
+                {{ expiresAt }}
+              </dd>
+            </div>
             <div class="flex items-center justify-between gap-3 py-2">
               <dt class="text-[12px] text-muted">{{ t('rkp.artifact.certificates') }}</dt>
               <dd class="text-[12px] font-medium">{{ certificates }}</dd>
@@ -230,6 +317,10 @@ onMounted(load);
             <div v-if="meta?.frame_layout" class="flex items-center justify-between gap-3 py-2">
               <dt class="text-[12px] text-muted">{{ t('rkp.frame.layout') }}</dt>
               <dd class="font-mono text-[11px]">{{ meta.frame_layout }}</dd>
+            </div>
+            <div v-if="meta?.ta_variant" class="flex items-center justify-between gap-3 py-2">
+              <dt class="text-[12px] text-muted">{{ t('rkp.artifact.variant') }}</dt>
+              <dd class="font-mono text-[11px]">{{ meta.ta_variant }}</dd>
             </div>
             <div class="flex items-center justify-between gap-3 py-2">
               <dt class="text-[12px] text-muted">{{ t('rkp.artifact.deviceId') }}</dt>
@@ -273,6 +364,6 @@ onMounted(load);
       </template>
     </AppSheet>
 
-    <AppBusyOverlay :open="busy" :label="busyLabel" />
+    <AppBusyOverlay :open="busy" :label="busyLabel" :log="log" />
   </div>
 </template>

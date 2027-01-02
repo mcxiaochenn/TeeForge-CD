@@ -27,7 +27,6 @@ const icons: Record<string, IconDef> = {
     ],
   },
   shield: { paths: ['M12 3.2 19 6.2v5c0 4-3 7.6-7 9.1-4-1.5-7-5.1-7-9.1v-5z'] },
-  refresh: { paths: ['M20 11a8 8 0 1 0-2.4 5.7', 'M20 5v6h-6'] },
   trash: { paths: ['M4 7h16', 'M9 7V5h6v2', 'M6.5 7 7.5 20h9L17.5 7', 'M10 11v5', 'M14 11v5'] },
   copy: {
     paths: ['M15 6.6A2.6 2.6 0 0 0 12.4 4H6.6A2.6 2.6 0 0 0 4 6.6v5.8A2.6 2.6 0 0 0 6.6 15'],
@@ -39,10 +38,8 @@ const icons: Record<string, IconDef> = {
     paths: ['M10.3 4.4 2.9 17.2A2 2 0 0 0 4.6 20.2h14.8a2 2 0 0 0 1.7-3L13.7 4.4a2 2 0 0 0-3.4 0Z', 'M12 9.4v4.2', 'M12 16.7h.01'],
   },
   search: { paths: ['M16.6 16.6 21 21'], circles: [[11, 11, 6.6]] },
-  download: { paths: ['M12 4v11', 'M7.5 10.5 12 15l4.5-4.5', 'M5 19h14'] },
   info: { paths: ['M12 11v5.5', 'M12 7.8h.01'], circles: [[12, 12, 8.6]] },
   lock: { paths: ['M8 10V7.6a4 4 0 0 1 8 0V10'], rects: [[4.5, 10, 15, 10, 2.4]] },
-  file: { paths: ['M6.5 3h6.6L18.5 8.4V21h-12z', 'M13 3v5.6h5.5'] },
 };
 </script>
 

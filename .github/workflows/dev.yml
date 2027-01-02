@@ -54,14 +54,35 @@ jobs:
           components: clippy, rustfmt
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
+      - name: Cache Cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-dev-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-dev-
+
       - name: Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Rust lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Rust lint (host + 4 Android ABIs)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          for TARGET in aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android; do
+            cargo clippy -p teeforge -p teeforge-hide --target "$TARGET" --locked -- -D warnings
+          done
 
       - name: Host tests
         run: cargo test --workspace --locked
+
+      - name: Keybox publish gates
+        run: |
+          cargo build --locked -p teeforge --bin teeforge
+          python3 -m unittest discover -s .github/scripts -p test_keybox_sync.py -v
 
       - name: Get version info
         id: ver
@@ -90,35 +111,16 @@ jobs:
           BUILD_CHANNEL: dev
         run: |
           echo "Building version=$VERSION code=$VERSION_CODE"
-
-          # module.prop 的 version/versionCode 由 xtask 用 VERSION/VERSION_CODE 环境变量自动生成
-          # module.prop version/versionCode are auto-written by xtask from VERSION/VERSION_CODE env
-          # config.conf 已从仓库移除，dev 构建动态生成（debug=1）
-          # config.conf removed from repo, generate dynamically for dev (debug=1)
-          cat > module/config.conf << 'OUTER'
-          # TeeForge-CD User Configuration (dev build)
-          debug=1
-          blhide=1
-          blhide_boot=1
-          blhide_security=1
-          blhide_vendor=1
-          blhide_oem=1
-          blhide_secureboot=1
-          blhide_realme=1
-          blhide_recovery=1
-          blhide_developer=1
-          blhide_selinux=1
-          blhide_virtual=1
-          blhide_delete=1
-          OUTER
-
+          # dev 渠道的 debug=1 config.conf 由 xtask 在暂存区自动生成，不污染源码树。
           chmod +x package.sh
           ./package.sh
 
-      - name: Verify outputs
+      - name: Verify outputs and compute checksums
         run: |
           cargo run --locked -p xtask -- verify
           (cd out/build/teeforge_cd && sha256sum -c .sha256)
+          test "$(stat -c%s out/teeforge_cd-*.zip)" -le 6291456
+          (cd out && sha256sum teeforge_cd-*.zip teeforge-* > SHA256SUMS)
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -127,6 +129,7 @@ jobs:
           path: |
             out/teeforge-*
             out/teeforge_cd-*.zip
+            out/SHA256SUMS
           retention-days: 30
 
       - name: Generate changelog
@@ -164,14 +167,17 @@ jobs:
           # 准备 dev 文件 Prepare dev files
           mkdir -p files/dev/update
           cp "${WORKSPACE}"/out/teeforge_cd-*.zip files/dev/teeforge_cd-dev.zip
+          cp "${WORKSPACE}/out/SHA256SUMS" files/dev/SHA256SUMS
           cp /tmp/CHANGELOG.md files/dev/CHANGELOG.md
+          ZIP_SHA256=$(sha256sum files/dev/teeforge_cd-dev.zip | awk '{print $1}')
 
-          # 生成 dev.json（供 KernelSU / Magisk / APatch 管理器内置更新使用）
+          # 生成 dev.json（供 KernelSU / Magisk / APatch 管理器内置更新使用，附带 sha256 供核验）
           cat > files/dev/update/dev.json << EOF
           {
             "versionCode": $VERSION_CODE,
             "version": "$VERSION",
             "zipUrl": "https://teeforge.mcxiaochen.top/files/dev/teeforge_cd-dev.zip",
+            "sha256": "$ZIP_SHA256",
             "changelog": "https://teeforge.mcxiaochen.top/files/dev/CHANGELOG.md"
           }
           EOF

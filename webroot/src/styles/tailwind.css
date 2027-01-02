@@ -87,21 +87,6 @@
   }
 }
 
-/* 页面切换的轻量过渡 */
-.page-enter-active,
-.page-leave-active {
-  transition:
-    opacity 180ms var(--ease),
-    transform 180ms var(--ease);
-}
-.page-enter-from {
-  opacity: 0;
-  transform: translateY(6px);
-}
-.page-leave-to {
-  opacity: 0;
-}
-
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

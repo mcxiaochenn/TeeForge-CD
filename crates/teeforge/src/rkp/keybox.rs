@@ -26,6 +26,8 @@ struct ParsedCertificate {
     der: Vec<u8>,
     subject_der: Vec<u8>,
     issuer_der: Vec<u8>,
+    not_before: u64,
+    not_after: u64,
     /// 未压缩 P-256 公钥；非 EC P-256 主体时为 `None`。
     public_key: Option<Vec<u8>>,
 }
@@ -38,16 +40,18 @@ fn fail(message: impl Into<String>) -> TfError {
     )
 }
 
-/// 完整产物：XML 之外还带上便于排查的 PEM 链与元信息。
-/// Everything the caller needs to persist: XML plus a readable chain and metadata.
+/// 完整产物：XML 之外还带上便于排查的 PEM 链、元信息与证书有效期。
+/// Everything the caller needs to persist: XML plus a readable chain, metadata, and validity.
 pub(crate) struct Built {
     pub(crate) xml: String,
     pub(crate) chain_pem: String,
     pub(crate) device_id: String,
     pub(crate) certificates: usize,
+    pub(crate) not_before: u64,
+    pub(crate) not_after: u64,
 }
 
-/// 同 `build`，但额外返回 PEM 链、device id 与证书数量。
+/// 同 `build`，但额外返回 PEM 链、device id、证书数量与有效期（叶子生效时间 / 全链最早过期时间）。
 pub(crate) fn build_full(secret: &SecretKey, chain_der: &[u8]) -> Result<Built> {
     let chain = parse_chain(chain_der)?;
     ensure_leaf_matches(secret, &chain)?;
@@ -65,6 +69,14 @@ pub(crate) fn build_full(secret: &SecretKey, chain_der: &[u8]) -> Result<Built> 
         .iter()
         .map(|index| &chain[*index])
         .collect::<Vec<_>>();
+    let not_before = ordered_certificates
+        .first()
+        .map_or(0, |cert| cert.not_before);
+    let not_after = ordered_certificates
+        .iter()
+        .map(|cert| cert.not_after)
+        .min()
+        .unwrap_or(0);
     let mut chain_pem = String::new();
     for certificate in &ordered_certificates {
         chain_pem.push_str(&pem("CERTIFICATE", &certificate.der));
@@ -74,6 +86,8 @@ pub(crate) fn build_full(secret: &SecretKey, chain_der: &[u8]) -> Result<Built> 
         chain_pem,
         device_id,
         certificates: ordered_certificates.len(),
+        not_before,
+        not_after,
     })
 }
 
@@ -102,6 +116,8 @@ fn parse_chain(data: &[u8]) -> Result<Vec<ParsedCertificate>> {
         let certificate = Certificate::from_der(der)
             .map_err(|error| fail(format!("解析 X.509 证书失败 [parse certificate]: {error}")))?;
         let tbs = &certificate.tbs_certificate;
+        let not_before = tbs.validity.not_before.to_unix_duration().as_secs();
+        let not_after = tbs.validity.not_after.to_unix_duration().as_secs();
         certificates.push(ParsedCertificate {
             der: der.to_vec(),
             subject_der: tbs
@@ -112,6 +128,8 @@ fn parse_chain(data: &[u8]) -> Result<Vec<ParsedCertificate>> {
                 .issuer
                 .to_der()
                 .map_err(|error| fail(format!("编码 issuer 失败 [encode issuer]: {error}")))?,
+            not_before,
+            not_after,
             public_key: p256_spki(tbs),
         });
         if certificates.len() > MAX_CERTIFICATES {
@@ -418,6 +436,9 @@ mod tests {
         let built = build_full(&leaf_key, &combined).expect("valid 2-cert chain");
         assert_eq!(built.certificates, 2);
         assert!(built.device_id.starts_with("teeforge-"));
+        // 2026-01-01T00:00:00Z = 1767225600, 2036-01-01T00:00:00Z = 2082758400
+        assert_eq!(built.not_before, 1_767_225_600);
+        assert_eq!(built.not_after, 2_082_758_400);
         crate::keybox_format::validate(built.xml.as_bytes()).expect("generated XML must be valid");
 
         // 私钥与叶子公钥不匹配时必须返回 keybox 阶段错误。

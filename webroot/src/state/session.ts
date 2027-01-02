@@ -1,7 +1,7 @@
-/** 会话状态：首屏数据只取一次，页面之间共享 [Shared session state] */
+/** 会话状态：首屏数据只取一次，页面之间共享；失败允许重试 [Shared session state] */
 
 import { reactive } from 'vue';
-import { api, type Bootstrap } from '../lib/api';
+import { api, formatApiError, type Bootstrap } from '../lib/api';
 
 export const session = reactive({
   loading: false,
@@ -22,8 +22,9 @@ export async function loadSession(force = false): Promise<void> {
       session.data = await api.bootstrap();
       session.loaded = true;
     } catch (error) {
-      session.error = error instanceof Error ? error.message : String(error);
-      session.loaded = true;
+      session.error = formatApiError(error);
+      // 失败不锁死 loaded=true，便于重试恢复。
+      session.loaded = false;
     } finally {
       session.loading = false;
       inflight = null;

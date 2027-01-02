@@ -2,6 +2,7 @@
 import { ref } from 'vue';
 import { useRouter } from 'vue-router';
 
+import { t } from '../../lib/i18n';
 import AppIcon from '../ui/AppIcon.vue';
 import PreferencesSheet from './PreferencesSheet.vue';
 
@@ -27,7 +28,7 @@ function goBack() {
         v-if="props.showBack"
         type="button"
         class="-ml-2 grid h-10 w-10 place-items-center rounded-full text-muted tap hover:bg-surface-alt hover:text-fg active:scale-95"
-        aria-label="back"
+        :aria-label="t('common.back')"
         @click="goBack"
       >
         <AppIcon name="back" :size="20" />
@@ -47,7 +48,7 @@ function goBack() {
       <button
         type="button"
         class="-mr-2 grid h-10 w-10 place-items-center rounded-full text-muted tap hover:bg-surface-alt hover:text-fg active:scale-95"
-        :aria-label="'preferences'"
+        :aria-label="t('common.preferences')"
         @click="preferencesOpen = true"
       >
         <AppIcon name="sliders" :size="20" />

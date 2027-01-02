@@ -32,15 +32,21 @@ if [ -d "$SCRIPT_DIR/out" ]; then
     echo -e "  已删除 [Removed]: out/"
 fi
 
+# 清理打包生成的 WebUI 产物目录
+if [ -d "$SCRIPT_DIR/module/webroot" ]; then
+    rm -rf "$SCRIPT_DIR/module/webroot"
+    echo -e "  已删除 [Removed]: module/webroot/"
+fi
+
 # 清理根目录残留的 zip 文件
 rm -f "$SCRIPT_DIR"/*.zip
 echo -e "  已删除 [Removed]: *.zip"
 
 if [ $ALL -eq 1 ]; then
-    # 清理 build 目录（如果存在）
-    if [ -d "$SCRIPT_DIR/build" ]; then
-        rm -rf "$SCRIPT_DIR/build"
-        echo -e "  已删除 [Removed]: build/"
+    # 清理 Rust 编译缓存目录（如果存在）
+    if [ -d "$SCRIPT_DIR/target" ]; then
+        rm -rf "$SCRIPT_DIR/target"
+        echo -e "  已删除 [Removed]: target/"
     fi
 fi
 

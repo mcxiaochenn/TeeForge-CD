@@ -4,6 +4,7 @@
 //! 模块版本与能力位，避免首屏发四五条命令。
 //! The UI calls `--bootstrap --json` once instead of issuing several shell calls.
 
+use crate::backend;
 use crate::config::{Config, KeyboxSource, TargetMode};
 use crate::logging::{self, Level};
 use crate::process;
@@ -11,13 +12,20 @@ use crate::rkp;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::time::Duration;
 
 pub(crate) const MODULE_PROP: &str = "/data/adb/modules/teeforge_cd/module.prop";
 
 /// `getprop` 全量输出解析成键值表。
 pub(crate) fn properties() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    let Ok(output) = process::output("getprop", std::iter::empty::<&str>()) else {
+    let Ok(output) = process::output_bounded(
+        "getprop",
+        std::iter::empty::<&str>(),
+        Duration::from_secs(5),
+        2 * 1024 * 1024,
+        "读取系统属性 [Read system properties]",
+    ) else {
         return map;
     };
     let Ok(text) = process::stdout_text(output, "getprop") else {
@@ -41,8 +49,37 @@ fn prop<'a>(map: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     map.get(key).map(String::as_str).unwrap_or_default()
 }
 
+fn kernel_release() -> String {
+    #[cfg(unix)]
+    {
+        let mut uts = std::mem::MaybeUninit::<libc::utsname>::uninit();
+        // SAFETY: uts 指向有效可写结构体。
+        if unsafe { libc::uname(uts.as_mut_ptr()) } == 0 {
+            // SAFETY: uname 返回 0 后 uts 已完整初始化。
+            let uts = unsafe { uts.assume_init() };
+            // SAFETY: uts.release 是以 NUL 结尾的 C 字符串缓冲区。
+            let cstr = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
+            if let Ok(text) = cstr.to_str() {
+                return text.trim().to_owned();
+            }
+        }
+    }
+    command_text("uname", &["-r"])
+}
+
+fn selinux_mode() -> String {
+    if let Ok(raw) = fs::read_to_string("/sys/fs/selinux/enforce") {
+        match raw.trim() {
+            "1" => return "Enforcing".to_owned(),
+            "0" => return "Permissive".to_owned(),
+            _ => {}
+        }
+    }
+    command_text("getenforce", &[])
+}
+
 fn command_text(program: &str, args: &[&str]) -> String {
-    process::output(program, args)
+    process::output_bounded(program, args, Duration::from_secs(3), 4096, program)
         .ok()
         .and_then(|output| process::stdout_text(output, program).ok())
         .map(|text| text.trim().to_owned())
@@ -96,8 +133,8 @@ pub(crate) fn bootstrap_value(config: &Config) -> Value {
             "verified_boot": prop(&props, "ro.boot.verifiedbootstate"),
         },
         "system": {
-            "kernel": command_text("uname", &["-r"]),
-            "selinux": command_text("getenforce", &[]),
+            "kernel": kernel_release(),
+            "selinux": selinux_mode(),
         },
         "module": {
             "version": version,
@@ -112,6 +149,7 @@ pub(crate) fn bootstrap_value(config: &Config) -> Value {
             "keybox_remote_slot": config.keybox_remote_slot,
             "target_mode": config.target_mode.label(),
         },
+        "backends": backend::probe_summary(config),
         "capabilities": {
             "rkp_platform": rkp::device_path_supported(),
             "rkp_supported": diagnosis.blockers.is_empty(),

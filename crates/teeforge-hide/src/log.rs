@@ -19,14 +19,23 @@ impl Level {
     }
 }
 
-// 与主程序日志格式保持一致，便于两段日志落进同一个文件后对照。
-// Keep the same line format as the main binary so both stages read alike in one log.
+fn format_hms_utc(unix_secs: u64) -> String {
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    format!("{hour:02}:{minute:02}:{second:02}")
+}
+
+// 与主程序日志格式保持一致（[HH:MM:SS] [LEVEL] ...），不引入外部依赖。
+// Keep the same readable [HH:MM:SS] [LEVEL] format as the main binary with std only.
 pub fn log(level: Level, message: impl AsRef<str>) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |value| value.as_secs());
     eprintln!(
         "[{}] [{}] {}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |value| value.as_secs()),
+        format_hms_utc(secs),
         level.label(),
         message.as_ref()
     );
@@ -51,7 +60,7 @@ fn parse_uptime(raw: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_uptime;
+    use super::{format_hms_utc, parse_uptime};
 
     #[test]
     fn parses_first_field_of_proc_uptime() {
@@ -64,5 +73,12 @@ mod tests {
     fn rejects_unparsable_uptime() {
         assert_eq!(parse_uptime(""), None);
         assert_eq!(parse_uptime("abc 1.00\n"), None);
+    }
+
+    #[test]
+    fn formats_hms_without_raw_unix_seconds() {
+        assert_eq!(format_hms_utc(0), "00:00:00");
+        assert_eq!(format_hms_utc(3661), "01:01:01");
+        assert_eq!(format_hms_utc(86_399), "23:59:59");
     }
 }

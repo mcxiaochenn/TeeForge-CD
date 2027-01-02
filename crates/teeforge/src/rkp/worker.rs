@@ -23,6 +23,7 @@ use std::process::Command;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 0xa000 字节的 base64 约 54 KB，回执还带诊断字段，留足余量。
 /// A 0xa000-byte frame is ~54 KB in base64; leave room for diagnostics.
 const MAX_REPLY_BYTES: usize = 96 * 1024;
@@ -35,7 +36,11 @@ fn worker_fail(code: &'static str, message: impl Into<String>) -> TfError {
     TfError::staged("ta", code, message)
 }
 
-pub(crate) fn sign(tmp_root: &Path, request: &[u8]) -> Result<RawFrame> {
+pub(crate) fn sign_with_variant(
+    tmp_root: &Path,
+    request: &[u8],
+    variant: Option<usize>,
+) -> Result<RawFrame> {
     let directory = unique_dir(tmp_root)?;
     let result = (|| {
         write_private(&directory.join("request.bin"), request)?;
@@ -46,10 +51,11 @@ pub(crate) fn sign(tmp_root: &Path, request: &[u8]) -> Result<RawFrame> {
             )
         })?;
         let mut command = Command::new(&executable);
-        command
-            .arg("--rkp-ta-worker")
-            .arg(&directory)
-            .env("LD_LIBRARY_PATH", VENDOR_LIBRARY_PATH);
+        command.arg("--rkp-ta-worker").arg(&directory);
+        if let Some(index) = variant {
+            command.arg(index.to_string());
+        }
+        command.env("LD_LIBRARY_PATH", VENDOR_LIBRARY_PATH);
         let output = process::run_bounded(
             command,
             "teeforge RKP worker",
@@ -81,11 +87,23 @@ pub(crate) fn sign(tmp_root: &Path, request: &[u8]) -> Result<RawFrame> {
 /// 回执必须保留结构化错误：早期用 `to_string()` 传字符串，父进程无法还原
 /// `stage/code/hint/raw`，诊断信息（hex、长度）全部丢失。
 /// Structured errors must survive the process boundary.
-pub(crate) fn execute(directory: &Path) -> Result<()> {
+pub(crate) fn execute(directory: &Path, variant: Option<usize>) -> Result<()> {
     let result = (|| {
         let request = read_bounded(&directory.join("request.bin"), protocol::MAX_REQUEST_SIZE)?;
         protocol::ta_payload(&request)?;
-        crate::rkp::ta::request(&request)
+        let options = match variant {
+            Some(index) => crate::rkp::ta::PROBES
+                .get(index)
+                .map(|(_, opts)| *opts)
+                .ok_or_else(|| {
+                    worker_fail(
+                        "unknown_variant",
+                        "未知 TA 变体序号 [unknown TA variant index]",
+                    )
+                })?,
+            None => crate::rkp::ta::CallOptions::default(),
+        };
+        crate::rkp::ta::request_with(&request, options)
     })();
     let reply = match result {
         Ok(frame) => json!({
@@ -111,8 +129,12 @@ pub(crate) fn execute(directory: &Path) -> Result<()> {
 /// 而不是整轮探测；构造参数（security_level）不同也无法复用同一个对象。
 /// Each variant gets its own child so a crash loses only that variant.
 pub(crate) fn probe_all(tmp_root: &Path, request: &[u8]) -> Result<Vec<Value>> {
-    let executable = env::current_exe()
-        .map_err(|error| TfError::new(format!("无法定位当前可执行文件 [current_exe]: {error}")))?;
+    let executable = env::current_exe().map_err(|error| {
+        worker_fail(
+            "worker_failed",
+            format!("无法定位当前可执行文件 [current_exe]: {error}"),
+        )
+    })?;
     let mut results = Vec::new();
     for (index, (label, _)) in crate::rkp::ta::PROBES.iter().enumerate() {
         let directory = unique_dir(tmp_root)?;
@@ -127,10 +149,11 @@ pub(crate) fn probe_all(tmp_root: &Path, request: &[u8]) -> Result<Vec<Value>> {
             let output = process::run_bounded(
                 command,
                 "teeforge RKP probe",
-                TIMEOUT,
+                PROBE_TIMEOUT,
                 4096,
                 "设备端 RKP 探测 [device RKP probe]",
-            )?;
+            )
+            .map_err(|error| worker_fail("probe_failed", error.to_string()))?;
             if !output.status.success() {
                 return Ok(json!({
                     "variant": label,
@@ -142,7 +165,10 @@ pub(crate) fn probe_all(tmp_root: &Path, request: &[u8]) -> Result<Vec<Value>> {
             }
             let reply = read_bounded(&directory.join("probe.json"), MAX_REPLY_BYTES)?;
             let mut value: Value = serde_json::from_slice(&reply).map_err(|error| {
-                TfError::new(format!("解析探测回执失败 [decode probe]: {error}"))
+                worker_fail(
+                    "reply_invalid",
+                    format!("解析探测回执失败 [decode probe]: {error}"),
+                )
             })?;
             if value.is_object() {
                 value["variant"] = json!(label);
@@ -163,9 +189,9 @@ pub(crate) fn execute_probe(directory: &Path, index: usize) -> Result<()> {
     let result = (|| {
         let request = read_bounded(&directory.join("request.bin"), protocol::MAX_REQUEST_SIZE)?;
         protocol::ta_payload(&request)?;
-        let (label, options) = crate::rkp::ta::PROBES
-            .get(index)
-            .ok_or_else(|| TfError::new("未知探测变体 [unknown probe variant]"))?;
+        let (label, options) = crate::rkp::ta::PROBES.get(index).ok_or_else(|| {
+            worker_fail("unknown_variant", "未知探测变体 [unknown probe variant]")
+        })?;
         let call = crate::rkp::ta::probe(&request, *options)?;
         Ok(json!({
             "ok": true,
@@ -246,10 +272,54 @@ fn restore_error(value: Option<&Value>) -> TfError {
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     use std::io::Read;
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|error| {
+                    if error.raw_os_error() == Some(libc::ELOOP) {
+                        worker_fail(
+                            "reply_unreadable",
+                            format!("{} 不能是符号链接 [must not be a symlink]", path.display()),
+                        )
+                    } else {
+                        worker_fail(
+                            "reply_unreadable",
+                            format!("打开 {} 失败 [open failed]: {error}", path.display()),
+                        )
+                    }
+                })?
+        }
+        #[cfg(not(unix))]
+        {
+            let metadata = fs::symlink_metadata(path).map_err(|error| {
+                worker_fail(
+                    "reply_unreadable",
+                    format!("读取 {} 失败 [read failed]: {error}", path.display()),
+                )
+            })?;
+            if !metadata.is_file() {
+                return Err(worker_fail(
+                    "reply_unreadable",
+                    format!("{} 不是普通文件 [not a regular file]", path.display()),
+                ));
+            }
+            fs::File::open(path).map_err(|error| {
+                worker_fail(
+                    "reply_unreadable",
+                    format!("打开 {} 失败 [open failed]: {error}", path.display()),
+                )
+            })?
+        }
+    };
+    let metadata = file.metadata().map_err(|error| {
         worker_fail(
             "reply_unreadable",
-            format!("读取 {} 失败 [read failed]: {error}", path.display()),
+            format!("读取 {} 元数据失败 [stat failed]: {error}", path.display()),
         )
     })?;
     if !metadata.is_file() {
@@ -258,12 +328,6 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
             format!("{} 不是普通文件 [not a regular file]", path.display()),
         ));
     }
-    let file = fs::File::open(path).map_err(|error| {
-        worker_fail(
-            "reply_unreadable",
-            format!("打开 {} 失败 [open failed]: {error}", path.display()),
-        )
-    })?;
     let mut bytes = Vec::new();
     file.take((limit + 1) as u64)
         .read_to_end(&mut bytes)

@@ -1,3 +1,4 @@
+use crate::backend::WritePolicy;
 use crate::error::{Result, TfError};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -15,7 +16,7 @@ pub(crate) struct PreservedMetadata {
     #[cfg(not(unix))]
     readonly: bool,
     #[cfg(target_os = "android")]
-    selinux: Vec<u8>,
+    selinux: Option<Vec<u8>>,
 }
 
 impl PreservedMetadata {
@@ -50,8 +51,8 @@ impl PreservedMetadata {
             let selinux = {
                 use std::os::fd::AsRawFd;
                 let mut label = vec![0u8; 4096];
-                // 文件句柄和缓冲区在调用期间有效；失败时不替换文件。
-                // The descriptor and buffer remain valid; failure prevents replacement.
+                // 文件句柄和缓冲区在调用期间有效；禁用 SELinux 或无 xattr 时降级为 None，其他错误仍中止替换。
+                // The descriptor and buffer remain valid; tolerate ENOTSUP/ENODATA on SELinux-disabled kernels, abort on other errors.
                 let size = unsafe {
                     libc::fgetxattr(
                         file.as_raw_fd(),
@@ -61,18 +62,24 @@ impl PreservedMetadata {
                     )
                 };
                 if size < 0 {
-                    return Err(std::io::Error::last_os_error().into());
+                    let error = std::io::Error::last_os_error();
+                    if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::ENODATA)) {
+                        None
+                    } else {
+                        return Err(error.into());
+                    }
+                } else {
+                    let size = usize::try_from(size).map_err(|_| {
+                        TfError::new("SELinux 标签长度无效 [Invalid SELinux label size]")
+                    })?;
+                    if size > label.len() {
+                        return Err(TfError::new(
+                            "SELinux 标签超出缓冲区上限 [SELinux label exceeds buffer limit]",
+                        ));
+                    }
+                    label.truncate(size);
+                    Some(label)
                 }
-                let size = usize::try_from(size).map_err(|_| {
-                    TfError::new("SELinux 标签长度无效 [Invalid SELinux label size]")
-                })?;
-                if size > label.len() {
-                    return Err(TfError::new(
-                        "SELinux 标签超出缓冲区上限 [SELinux label exceeds buffer limit]",
-                    ));
-                }
-                label.truncate(size);
-                label
             };
             Ok(Self {
                 uid: metadata.uid(),
@@ -116,7 +123,7 @@ impl PreservedMetadata {
             file.set_permissions(permissions)?;
         }
         #[cfg(target_os = "android")]
-        {
+        if let Some(label) = &self.selinux {
             use std::os::fd::AsRawFd;
             // 标签来自原文件；不猜测或硬编码 SELinux 上下文。
             // Copy the source label rather than guessing a SELinux context.
@@ -124,8 +131,8 @@ impl PreservedMetadata {
                 libc::fsetxattr(
                     file.as_raw_fd(),
                     c"security.selinux".as_ptr(),
-                    self.selinux.as_ptr().cast(),
-                    self.selinux.len(),
+                    label.as_ptr().cast(),
+                    label.len(),
                     0,
                 )
             } != 0
@@ -231,6 +238,26 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     write_with_mode(path, data, true)
 }
 
+/// 按声明式 `WritePolicy` 分派原子写入，消除调用方按 `Option<PreservedMetadata>` 猜测策略。
+/// Dispatch atomic writes by declarative `WritePolicy` instead of implicit option checks.
+pub(crate) fn write_with_policy(
+    path: &Path,
+    data: &[u8],
+    policy: WritePolicy,
+    preserved: Option<&PreservedMetadata>,
+) -> Result<()> {
+    match policy {
+        WritePolicy::Standard => write(path, data),
+        WritePolicy::Private0600 => write_private(path, data),
+        WritePolicy::PreserveMetadata => {
+            let metadata = preserved.ok_or_else(|| {
+                TfError::new("缺少待保留的文件元数据 [Missing preserved metadata for policy write]")
+            })?;
+            write_preserved(path, data, metadata)
+        }
+    }
+}
+
 fn write_with_mode(path: &Path, data: &[u8], private: bool) -> Result<()> {
     let parent = path
         .parent()
@@ -243,12 +270,10 @@ fn write_with_mode(path: &Path, data: &[u8], private: bool) -> Result<()> {
         let temporary = temp_path(path, attempt)?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        if private {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(if private { 0o600 } else { 0o644 });
         }
         let opened = options.open(&temporary);
         let mut file = match opened {
@@ -258,6 +283,17 @@ fn write_with_mode(path: &Path, data: &[u8], private: bool) -> Result<()> {
         };
 
         let result = (|| -> Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // 显式设置权限，避免异常 umask 导致文件全局可写。
+                // Set permissions explicitly so permissive umasks cannot create world-writable files.
+                file.set_permissions(fs::Permissions::from_mode(if private {
+                    0o600
+                } else {
+                    0o644
+                }))?;
+            }
             file.write_all(data)?;
             file.sync_all()?;
             drop(file);
@@ -276,6 +312,7 @@ fn write_with_mode(path: &Path, data: &[u8], private: bool) -> Result<()> {
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn write_with_backup(path: &Path, data: &[u8]) -> Result<()> {
     write_backup_with_mode(path, data, false)
 }

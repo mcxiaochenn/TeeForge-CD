@@ -14,14 +14,19 @@ const SHT_DYNSYM: u32 = 11;
 const SYMBOL_SIZE: usize = 24;
 const STT_FUNC: u8 = 2;
 
-/// 读取 `path` 中名字包含 `needle` 的函数符号，去重排序。
-pub(crate) fn function_symbols(path: &str, needle: &str) -> Result<Vec<String>> {
+/// 读取 `path` 中名字包含任一关键字的函数符号，单次读取去重排序。
+pub(crate) fn function_symbols_any(path: &str, needles: &[&str]) -> Result<Vec<String>> {
     let data = fs::read(path)
         .map_err(|error| TfError::new(format!("读取 {path} 失败 [read failed]: {error}")))?;
-    parse(&data, needle)
+    parse_any(&data, needles)
 }
 
+#[cfg(test)]
 fn parse(data: &[u8], needle: &str) -> Result<Vec<String>> {
+    parse_any(data, &[needle])
+}
+
+fn parse_any(data: &[u8], needles: &[&str]) -> Result<Vec<String>> {
     if data.get(..4) != Some(b"\x7fELF") {
         return Err(fail("不是 ELF 文件 [not an ELF file]"));
     }
@@ -87,7 +92,7 @@ fn parse(data: &[u8], needle: &str) -> Result<Vec<String>> {
                 continue;
             }
             if let Some(name) = read_name(strings, name_offset) {
-                if name.contains(needle) {
+                if needles.iter().any(|needle| name.contains(needle)) {
                     names.push(name);
                 }
             }

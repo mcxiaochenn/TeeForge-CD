@@ -1,6 +1,7 @@
 {
-  "versionCode": 199,
-  "version": "v0.8.2-e21d201",
+  "versionCode": 200,
+  "version": "v0.8.2-8260247",
   "zipUrl": "https://teeforge.mcxiaochen.top/files/dev/teeforge_cd-dev.zip",
+  "sha256": "fa1b1dd1665d6dfc2e3af36fdf03497f8ab9df2787ec1992239b0c746330c3ec",
   "changelog": "https://teeforge.mcxiaochen.top/files/dev/CHANGELOG.md"
 }

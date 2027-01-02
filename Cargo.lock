@@ -469,6 +469,7 @@ dependencies = [
  "libc",
  "libloading",
  "p256",
+ "pkcs8",
  "roxmltree",
  "serde_json",
  "sha2",

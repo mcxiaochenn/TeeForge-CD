@@ -1,8 +1,9 @@
 use crate::atomic_file;
+use crate::backend::{self, BackendAdapter, BackendDescriptor, BackendStatus, WritePolicy};
 use crate::config::{Config, TargetMode};
 use crate::error::{Result, TfError};
+use crate::lock;
 use crate::logging::{self, Level};
-use crate::omk;
 use crate::process;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -10,13 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const TARGET_BEGIN: &str = "# BEGIN TeeForge-CD managed targets";
-const TARGET_END: &str = "# END TeeForge-CD managed targets";
 const PACKAGE_LIST_TIMEOUT: Duration = Duration::from_secs(12);
 const PACKAGE_LIST_FALLBACK_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PACKAGE_LIST_BYTES: usize = 4 * 1024 * 1024;
-const TEESIM_PROFILE: &str = "teeforge";
-const TEESIM_MARKER: &str = "_teeforgeManaged";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PackageRecord {
@@ -99,287 +96,62 @@ pub(crate) fn parse_user_packages(text: &str) -> Result<Vec<PackageRecord>> {
         .collect())
 }
 
-fn valid_package_name(value: &str) -> bool {
+pub(crate) fn valid_package_name(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
 }
 
-fn package_line_name(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
-        return None;
-    }
-    let name = trimmed
-        .strip_suffix('!')
-        .or_else(|| trimmed.strip_suffix('?'));
-    let name = name.unwrap_or(trimmed).trim();
-    valid_package_name(name).then_some(name)
-}
-
-fn render_target_file(text: &str, packages: &[PackageRecord]) -> Result<String> {
-    let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
-    let begin = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| (line.trim() == TARGET_BEGIN).then_some(index))
-        .collect::<Vec<_>>();
-    let end = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| (line.trim() == TARGET_END).then_some(index))
-        .collect::<Vec<_>>();
-    if begin.len() > 1 || end.len() > 1 || begin.len() != end.len() {
-        return Err(TfError::new(
-            "target.txt 管理区块标记不完整或重复 [target.txt managed markers are incomplete or duplicated]",
-        ));
-    }
-    if let (Some(begin), Some(end)) = (begin.first(), end.first())
-        && begin >= end
-    {
-        return Err(TfError::new(
-            "target.txt 管理区块顺序无效 [target.txt managed marker order is invalid]",
-        ));
-    }
-
-    let (outside, legacy_generated) = if let (Some(begin), Some(end)) = (begin.first(), end.first())
-    {
-        let before = &lines[..*begin];
-        let mut after = &lines[*end + 1..];
-        // 区块后的第一个空行是本工具生成的分隔符；只移除 TARGET_END 之后的首个空行，不误删头部用户空行。
-        // Remove only our separator blank line immediately after TARGET_END, preserving leading user lines.
-        if after.first().is_some_and(String::is_empty) {
-            after = &after[1..];
-        }
-        let mut outside = Vec::with_capacity(before.len() + after.len());
-        outside.extend(before.iter().cloned());
-        outside.extend(after.iter().cloned());
-        (outside, false)
-    } else {
-        let legacy_generated = lines.iter().all(|line| {
-            let trimmed = line.trim();
-            trimmed.is_empty() || package_line_name(trimmed) == Some(trimmed)
-        });
-        if legacy_generated {
-            (Vec::new(), true)
-        } else {
-            (lines, false)
-        }
-    };
-
-    // 受管区块之外的合法条目归用户所有；自动生成时不得重复或改变其模式。
-    // Valid entries outside the managed block belong to the user and keep their modes.
-    let user_packages = if legacy_generated {
-        HashSet::new()
-    } else {
-        outside
-            .iter()
-            .filter_map(|line| package_line_name(line))
-            .map(str::to_owned)
-            .collect::<HashSet<_>>()
-    };
-    let managed = packages
-        .iter()
-        .filter(|package| !user_packages.contains(&package.name))
-        .map(|package| package.name.as_str())
-        .collect::<Vec<_>>();
-
-    let mut rendered = Vec::with_capacity(managed.len() + outside.len() + 2);
-    rendered.push(TARGET_BEGIN.to_owned());
-    rendered.extend(managed.into_iter().map(str::to_owned));
-    rendered.push(TARGET_END.to_owned());
-    if !outside.is_empty() {
-        rendered.push(String::new());
-        rendered.extend(outside);
-    }
-    Ok(format!("{}\n", rendered.join("\n")))
-}
-
-fn profile_entry(entry: &str) -> Result<ProfileEntry<'_>> {
-    if let Some(uid) = entry.strip_prefix("uid:") {
-        let uid = uid.parse::<u32>().map_err(|_| {
-            TfError::new(format!(
-                "TEESimulator apps 含无效 UID [TEESimulator apps contains invalid UID]: {entry}"
-            ))
-        })?;
-        return Ok(ProfileEntry::Uid(uid));
-    }
-    let (package, user) = match entry.rsplit_once('@') {
-        Some((package, user)) if user.bytes().all(|byte| byte.is_ascii_digit()) => {
-            (package, Some(user.parse::<u32>().map_err(|_| {
-                TfError::new(format!(
-                    "TEESimulator apps 含无效用户 [TEESimulator apps contains invalid user]: {entry}"
-                ))
-            })?))
-        }
-        _ => (entry, None),
-    };
-    if !valid_package_name(package) {
-        return Err(TfError::new(format!(
-            "TEESimulator apps 含无效包名 [TEESimulator apps contains invalid package]: {entry}"
-        )));
-    }
-    Ok(ProfileEntry::Package(package, user.unwrap_or(0)))
-}
-
-enum ProfileEntry<'a> {
-    Package(&'a str, u32),
-    Uid(u32),
-}
-
-fn render_teesim_config(text: &str, packages: &[PackageRecord]) -> Result<String> {
-    let mut root: Value = serde_json::from_str(text).map_err(|error| {
-        TfError::new(format!(
-            "TEESimulator config.json 无效 [invalid config.json]: {error}"
-        ))
-    })?;
-    let root_object = root.as_object_mut().ok_or_else(|| {
-        TfError::new("TEESimulator config.json 根节点不是对象 [config.json root is not an object]")
-    })?;
-    if root_object.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(TfError::new(
-            "TEESimulator config.json 版本不是 1 [config.json version is not 1]",
-        ));
-    }
-    let profiles = root_object
-        .get_mut("profiles")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| {
-            TfError::new(
-                "TEESimulator config.json 缺少 profiles 对象 [config.json lacks profiles object]",
-            )
-        })?;
-    if profiles.is_empty() {
-        return Err(TfError::new(
-            "TEESimulator config.json 没有 profile [config.json has no profiles]",
-        ));
-    }
-
-    // 其他 profile 对主用户包名和 UID 的声明优先，避免同一应用被重复分配。
-    // Claims from other profiles take priority for primary-user package names and UIDs.
-    let mut claimed_packages = HashSet::new();
-    let mut claimed_uids = HashSet::new();
-    for (id, profile) in profiles.iter() {
-        if id == TEESIM_PROFILE {
-            continue;
-        }
-        let profile = profile.as_object().ok_or_else(|| {
-            TfError::new(format!(
-                "TEESimulator profile 不是对象 [profile is not an object]: {id}"
-            ))
-        })?;
-        let Some(apps) = profile.get("apps") else {
-            continue;
-        };
-        let apps = apps.as_array().ok_or_else(|| {
-            TfError::new(format!(
-                "TEESimulator profile.apps 不是数组 [profile.apps is not an array]: {id}"
-            ))
-        })?;
-        for entry in apps {
-            let entry = entry.as_str().ok_or_else(|| {
-                TfError::new(format!(
-                    "TEESimulator profile.apps 含非字符串 [profile.apps contains non-string]: {id}"
-                ))
-            })?;
-            match profile_entry(entry)? {
-                ProfileEntry::Package(package, 0) => {
-                    claimed_packages.insert(package.to_owned());
-                }
-                ProfileEntry::Package(_, _) => {}
-                ProfileEntry::Uid(uid) => {
-                    claimed_uids.insert(uid);
-                }
-            }
-        }
-    }
-
-    let selected = if let Some(profile) = profiles.get_mut(TEESIM_PROFILE) {
-        let profile = profile.as_object_mut().ok_or_else(|| {
-            TfError::new(
-                "TEESimulator teeforge profile 不是对象 [teeforge profile is not an object]",
-            )
-        })?;
-        if profile.get(TEESIM_MARKER) != Some(&Value::Bool(true)) {
-            return Err(TfError::new(
-                "TEESimulator teeforge profile 缺少管理标记 [teeforge profile lacks management marker]",
-            ));
-        }
-        if !profile.get("apps").is_some_and(Value::is_array) {
-            return Err(TfError::new(
-                "TEESimulator teeforge.apps 不是数组 [teeforge.apps is not an array]",
-            ));
-        }
-        profile
-    } else {
-        let template = profiles.get("default").and_then(Value::as_object).ok_or_else(|| {
-            TfError::new(
-                "TEESimulator 首次创建需要合法 default profile [first setup requires a valid default profile]",
-            )
-        })?;
-        profiles.insert(TEESIM_PROFILE.to_owned(), Value::Object(template.clone()));
-        profiles
-            .get_mut(TEESIM_PROFILE)
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| {
-                TfError::new(
-                    "无法创建 TEESimulator teeforge profile [unable to create teeforge profile]",
-                )
-            })?
-    };
-    selected.insert(TEESIM_MARKER.to_owned(), Value::Bool(true));
-    let apps = packages
-        .iter()
-        .filter(|package| {
-            !claimed_packages.contains(&package.name)
-                && !package.uids.iter().any(|uid| claimed_uids.contains(uid))
-        })
-        .map(|package| Value::String(package.name.clone()))
-        .collect::<Vec<_>>();
-    selected.insert("apps".to_owned(), Value::Array(apps));
-
-    serde_json::to_string_pretty(&root)
-        .map(|json| format!("{json}\n"))
-        .map_err(|error| {
-            TfError::new(format!(
-                "TEESimulator config.json 序列化失败 [failed to serialize config.json]: {error}"
-            ))
-        })
-}
-
 struct PendingUpdate {
-    label: &'static str,
+    descriptor: &'static BackendDescriptor,
     path: PathBuf,
     original: Option<Vec<u8>>,
     rendered: Vec<u8>,
-    metadata: Option<atomic_file::PreservedMetadata>,
+    preserved: Option<atomic_file::PreservedMetadata>,
 }
 
 impl PendingUpdate {
     fn from_text(
-        label: &'static str,
-        path: &Path,
+        descriptor: &'static BackendDescriptor,
+        path: PathBuf,
         original: Option<Vec<u8>>,
         rendered: String,
+        preserved: Option<atomic_file::PreservedMetadata>,
     ) -> Self {
         Self {
-            label,
-            path: path.to_path_buf(),
+            descriptor,
+            path,
             original,
             rendered: rendered.into_bytes(),
-            metadata: None,
+            preserved,
         }
     }
 
     fn changed(&self) -> bool {
         self.original.as_deref() != Some(self.rendered.as_slice())
     }
+
+    fn display_label(&self) -> String {
+        format!(
+            "{} {}",
+            self.descriptor.display_name, self.descriptor.scope_file_label
+        )
+    }
+
+    fn detail(&self) -> BackendUpdateDetail {
+        BackendUpdateDetail {
+            id: self.descriptor.slug,
+            display_name: self.descriptor.display_name,
+            path: self.path.clone(),
+            changed: self.changed(),
+        }
+    }
 }
 
 fn commit_updates(updates: &[PendingUpdate]) -> Result<()> {
-    // 写入前再次核对原始内容，避免覆盖读取后由其他进程完成的更新。
-    // Recheck originals before writing so concurrent updates are never overwritten.
+    // 写入前再次核对原始内容与保留元数据，避免覆盖读取后由其他进程完成的更新。
+    // Recheck originals and preserved metadata before writing so concurrent updates are never overwritten.
     for update in updates.iter().filter(|update| update.changed()) {
         let current = match fs::read(&update.path) {
             Ok(value) => Some(value),
@@ -392,30 +164,42 @@ fn commit_updates(updates: &[PendingUpdate]) -> Result<()> {
                 update.path.display()
             )));
         }
-        if let Some(metadata) = &update.metadata
-            && &atomic_file::PreservedMetadata::read(&update.path)? != metadata
-        {
-            return Err(TfError::new(
-                "OMK 文件元数据已变化，未覆盖 [OMK metadata changed; not overwritten]",
-            ));
+        if update.descriptor.scope_write_policy == WritePolicy::PreserveMetadata {
+            let expected = update.preserved.as_ref().ok_or_else(|| {
+                TfError::new(format!(
+                    "{} 缺少原文件元数据快照 [Missing metadata snapshot]",
+                    update.display_label()
+                ))
+            })?;
+            if &atomic_file::PreservedMetadata::read(&update.path)? != expected {
+                return Err(TfError::new(format!(
+                    "{} 文件元数据已变化，未覆盖 [{} metadata changed; not overwritten]",
+                    update.display_label(),
+                    update.display_label()
+                )));
+            }
         }
     }
 
     let mut written: Vec<&PendingUpdate> = Vec::new();
     for update in updates.iter().filter(|update| update.changed()) {
-        let result = if let Some(metadata) = &update.metadata {
-            let backup = PathBuf::from(format!("{}.teeforge.bak", update.path.display()));
-            atomic_file::write_preserved(
-                &backup,
-                update.original.as_deref().unwrap_or_default(),
-                metadata,
-            )
-            .and_then(|()| atomic_file::write_preserved(&update.path, &update.rendered, metadata))
-        } else if update.original.is_some() {
-            atomic_file::write_with_backup(&update.path, &update.rendered)
-        } else {
-            atomic_file::write(&update.path, &update.rendered)
+        let policy = update.descriptor.scope_write_policy;
+        let preserved = update.preserved.as_ref();
+        let backup_result = match (
+            &update.original,
+            update
+                .descriptor
+                .scope_backup_policy
+                .backup_path(&update.path),
+        ) {
+            (Some(original), Some(backup_path)) => {
+                atomic_file::write_with_policy(&backup_path, original, policy, preserved)
+            }
+            _ => Ok(()),
         };
+        let result = backup_result.and_then(|()| {
+            atomic_file::write_with_policy(&update.path, &update.rendered, policy, preserved)
+        });
         if let Err(error) = result {
             // 多后端作为一个事务提交，任一失败都恢复本轮已写入的目标。
             // Multiple backends commit as one transaction; any failure rolls back this run.
@@ -445,15 +229,36 @@ fn restore_update(update: &PendingUpdate) -> Result<()> {
         ));
     }
     match &update.original {
-        Some(original) => match &update.metadata {
-            Some(metadata) => atomic_file::write_preserved(&update.path, original, metadata),
-            None => atomic_file::write(&update.path, original),
-        },
+        Some(original) => atomic_file::write_with_policy(
+            &update.path,
+            original,
+            update.descriptor.scope_write_policy,
+            update.preserved.as_ref(),
+        ),
         None => match fs::remove_file(&update.path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BackendUpdateDetail {
+    pub(crate) id: &'static str,
+    pub(crate) display_name: &'static str,
+    pub(crate) path: PathBuf,
+    pub(crate) changed: bool,
+}
+
+impl BackendUpdateDetail {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "display_name": self.display_name,
+            "path": self.path.display().to_string(),
+            "changed": self.changed,
+        })
     }
 }
 
@@ -463,10 +268,12 @@ pub(crate) enum GenerateOutcome {
     Unchanged {
         package_count: usize,
         backend_count: usize,
+        details: Vec<BackendUpdateDetail>,
     },
     Updated {
         package_count: usize,
         backend_count: usize,
+        details: Vec<BackendUpdateDetail>,
     },
 }
 
@@ -477,12 +284,14 @@ impl GenerateOutcome {
             Self::Unchanged {
                 package_count,
                 backend_count,
+                ..
             } => format!(
                 "目标配置已是最新，无需写入（已处理 {package_count} 个用户应用、检查 {backend_count} 个目标配置） [Target configs are already current; no write needed; processed {package_count} user apps and checked {backend_count} target configs]"
             ),
             Self::Updated {
                 package_count,
                 backend_count,
+                ..
             } => format!(
                 "目标配置更新完成（已处理 {package_count} 个用户应用、更新 {backend_count} 个目标配置） [Target config update complete; processed {package_count} user apps and updated {backend_count} target configs]"
             ),
@@ -496,6 +305,38 @@ impl GenerateOutcome {
         };
         logging::log(level, self.message());
     }
+
+    /// 唯一 `GenerateOutcome -> JSON` 映射（供 `--generate --json`、`--target-apply`、`--target-mode` 共用）。
+    /// Single `GenerateOutcome -> JSON` mapping shared across CLI and target commands.
+    pub(crate) fn to_json(&self) -> Value {
+        match self {
+            Self::SkippedNoBackend => json!({
+                "state": "skipped",
+                "reason": "no_backend",
+                "details": [],
+            }),
+            Self::Unchanged {
+                package_count,
+                backend_count,
+                details,
+            } => json!({
+                "state": "unchanged",
+                "packages": package_count,
+                "backends": backend_count,
+                "details": details.iter().map(BackendUpdateDetail::to_json).collect::<Vec<_>>(),
+            }),
+            Self::Updated {
+                package_count,
+                backend_count,
+                details,
+            } => json!({
+                "state": "updated",
+                "packages": package_count,
+                "backends": backend_count,
+                "details": details.iter().map(BackendUpdateDetail::to_json).collect::<Vec<_>>(),
+            }),
+        }
+    }
 }
 
 enum PlannedGenerate {
@@ -506,42 +347,75 @@ enum PlannedGenerate {
     },
 }
 
+struct ReadyBackend {
+    adapter: &'static dyn BackendAdapter,
+    path: PathBuf,
+    file_exists: bool,
+}
+
 fn plan_generate(
     config: &Config,
     selection_override: Option<&HashSet<String>>,
     list_packages: impl FnOnce() -> Result<String>,
 ) -> Result<PlannedGenerate> {
-    let target_active = config
-        .target_txt
-        .parent()
-        .is_some_and(|parent| parent.is_dir());
-    let teesim_active = config.teesim_config.is_file();
-    let omk_active = if config.omk_enabled {
-        match fs::symlink_metadata(&config.omk_injector_config) {
-            Ok(_) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                logging::log(
-                    Level::Warn,
-                    "OMK 配置尚不存在，已跳过；请先完成 OMK 启动 [OMK config missing; skipped; initialize OMK first]",
-                );
-                false
+    let mut ready = Vec::new();
+    for &adapter in backend::all() {
+        let descriptor = adapter.descriptor();
+        if !descriptor.capabilities.target_scope {
+            continue;
+        }
+        match adapter.probe_scope(config) {
+            BackendStatus::Ready { path, file_exists } => {
+                ready.push(ReadyBackend {
+                    adapter,
+                    path,
+                    file_exists,
+                });
             }
-            Err(error) => {
-                return Err(TfError::from(error).context(config.omk_injector_config.display()));
+            BackendStatus::NotInstalled => {
+                logging::log(
+                    Level::Debug,
+                    format!(
+                        "{}：未安装，已跳过 [not installed; skipped]",
+                        descriptor.display_name
+                    ),
+                );
+            }
+            BackendStatus::Disabled { reason } => {
+                logging::log(
+                    Level::Debug,
+                    format!(
+                        "{}：已禁用（{}），已跳过 [disabled ({}); skipped]",
+                        descriptor.display_name,
+                        reason.label(),
+                        reason.label()
+                    ),
+                );
+            }
+            BackendStatus::Uninitialized { hint, .. } => {
+                logging::log(Level::Warn, hint);
+            }
+            BackendStatus::Broken { path, reason } => {
+                return Err(TfError::new(format!(
+                    "{} 配置状态异常，中止更新 [{} config broken; aborting]: {}: {reason}",
+                    descriptor.display_name,
+                    descriptor.display_name,
+                    path.display()
+                )));
             }
         }
-    } else {
-        false
-    };
-    if !target_active && !teesim_active && !omk_active {
+    }
+
+    if ready.is_empty() {
         return Ok(PlannedGenerate::SkippedNoBackend);
     }
-    let backend_count =
-        usize::from(target_active) + usize::from(teesim_active) + usize::from(omk_active);
+
     logging::log(
         Level::Info,
         format!(
-            "检测到 {backend_count} 个兼容目标配置 [Detected {backend_count} compatible target configs]"
+            "检测到 {} 个兼容目标配置 [Detected {} compatible target configs]",
+            ready.len(),
+            ready.len()
         ),
     );
     logging::log(
@@ -558,55 +432,46 @@ fn plan_generate(
             packages.len()
         ),
     );
-    let mut updates = Vec::new();
-    if target_active {
-        let original = match fs::read(&config.target_txt) {
-            Ok(value) => Some(value),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(TfError::from(error).context(config.target_txt.display())),
+
+    let mut updates = Vec::with_capacity(ready.len());
+    for item in ready {
+        let descriptor = item.adapter.descriptor();
+        let preserved = if descriptor.scope_write_policy == WritePolicy::PreserveMetadata {
+            Some(atomic_file::PreservedMetadata::read(&item.path)?)
+        } else {
+            None
         };
-        let current = std::str::from_utf8(original.as_deref().unwrap_or_default()).map_err(|_| {
+        let original = match fs::read(&item.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && descriptor.allow_create_scope_file =>
+            {
+                None
+            }
+            Err(error) => return Err(TfError::from(error).context(item.path.display())),
+        };
+        if original.is_none() && !item.file_exists && !descriptor.allow_create_scope_file {
+            return Err(TfError::new(format!(
+                "{} 配置文件不存在，拒绝新建 [{} config missing; refusing to create]: {}",
+                descriptor.display_name,
+                descriptor.display_name,
+                item.path.display()
+            )));
+        }
+        let current =
+            std::str::from_utf8(original.as_deref().unwrap_or_default()).map_err(|_| {
                 TfError::new(format!(
-                    "target.txt 不是 UTF-8，未覆盖 [target.txt is not UTF-8; refusing to overwrite]: {}",
-                    config.target_txt.display()
+                    "{} 不是 UTF-8，未覆盖 [{} is not UTF-8; refusing to overwrite]: {}",
+                    descriptor.scope_file_label,
+                    descriptor.scope_file_label,
+                    item.path.display()
                 ))
             })?;
-        let rendered = render_target_file(current, &packages)?;
+        let rendered = item.adapter.render_scope(current, &packages)?;
         updates.push(PendingUpdate::from_text(
-            "Tricky Store/TEESimulator-RS target.txt",
-            &config.target_txt,
-            original,
-            rendered,
+            descriptor, item.path, original, rendered, preserved,
         ));
-    }
-    if teesim_active {
-        let current = fs::read_to_string(&config.teesim_config)
-            .map_err(|error| TfError::from(error).context(config.teesim_config.display()))?;
-        let rendered = render_teesim_config(&current, &packages)?;
-        updates.push(PendingUpdate::from_text(
-            "TEESimulator config.json",
-            &config.teesim_config,
-            Some(current.into_bytes()),
-            rendered,
-        ));
-    }
-    if omk_active {
-        let metadata = atomic_file::PreservedMetadata::read(&config.omk_injector_config)?;
-        let current = fs::read_to_string(&config.omk_injector_config)
-            .map_err(|error| TfError::from(error).context(config.omk_injector_config.display()))?;
-        let names = packages
-            .iter()
-            .map(|package| package.name.clone())
-            .collect::<Vec<_>>();
-        let rendered = omk::render(&current, &names)?;
-        let mut update = PendingUpdate::from_text(
-            "Oh My Keymint injector.toml",
-            &config.omk_injector_config,
-            Some(current.into_bytes()),
-            rendered,
-        );
-        update.metadata = Some(metadata);
-        updates.push(update);
     }
     Ok(PlannedGenerate::Ready {
         package_count: packages.len(),
@@ -624,23 +489,29 @@ fn commit_planned(planned: PlannedGenerate) -> Result<GenerateOutcome> {
     };
     let changed = updates.iter().filter(|update| update.changed()).count();
     commit_updates(&updates)?;
+    let details = updates
+        .iter()
+        .map(PendingUpdate::detail)
+        .collect::<Vec<_>>();
     for update in &updates {
         let state = if update.changed() {
             "已更新 [updated]"
         } else {
             "已是最新 [already current]"
         };
-        logging::log(Level::Info, format!("{}：{state}", update.label));
+        logging::log(Level::Info, format!("{}：{state}", update.display_label()));
     }
     if changed == 0 {
         Ok(GenerateOutcome::Unchanged {
             package_count,
             backend_count: updates.len(),
+            details,
         })
     } else {
         Ok(GenerateOutcome::Updated {
             package_count,
             backend_count: changed,
+            details,
         })
     }
 }
@@ -654,6 +525,7 @@ fn generate_with(
 }
 
 pub(crate) fn generate(config: &Config) -> Result<GenerateOutcome> {
+    let _guard = lock::acquire(&config.lock_path(), lock::DEFAULT_TIMEOUT)?;
     generate_with(config, list_installed_packages)
 }
 
@@ -661,7 +533,7 @@ pub(crate) fn generate(config: &Config) -> Result<GenerateOutcome> {
 /// Heartbeat for long silent steps so the UI never looks frozen.
 fn with_heartbeat<T>(label: &'static str, task: impl FnOnce() -> Result<T>) -> Result<T> {
     use std::sync::mpsc::{RecvTimeoutError, channel};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let (stop, receiver) = channel::<()>();
     let handle = std::thread::spawn(move || {
@@ -894,26 +766,7 @@ fn read_selection(config: &Config) -> Result<Option<HashSet<String>>> {
     Ok(Some(names.into_iter().collect()))
 }
 
-/// 当前实际存在的后端名称，供列表页展示。
-pub(crate) fn backend_names(config: &Config) -> Vec<&'static str> {
-    let mut names = Vec::new();
-    if config
-        .target_txt
-        .parent()
-        .is_some_and(|parent| parent.is_dir())
-    {
-        names.push("tricky");
-    }
-    if config.teesim_config.is_file() {
-        names.push("teesim");
-    }
-    if config.omk_enabled && fs::symlink_metadata(&config.omk_injector_config).is_ok() {
-        names.push("omk");
-    }
-    names
-}
-
-/// 二级页列表数据：已安装应用 + 当前是否被选中。
+/// 二级页列表数据：已安装应用 + 当前是否被选中 + 后端详情。
 pub(crate) fn list_value(config: &Config) -> Result<Value> {
     let text = list_installed_packages()?;
     let packages = parse_user_packages(&text)?;
@@ -939,7 +792,8 @@ pub(crate) fn list_value(config: &Config) -> Result<Value> {
         .count();
     Ok(json!({
         "mode": config.target_mode.label(),
-        "backends": backend_names(config),
+        "backends": backend::active_slugs(config),
+        "backend_details": backend::probe_summary(config),
         "packages": items,
         "counts": { "installed": packages.len(), "selected": selected_count },
     }))
@@ -976,6 +830,7 @@ pub(crate) fn apply_selection(
     user_config: &Path,
     names: Vec<String>,
 ) -> Result<Value> {
+    let _guard = lock::acquire(&config.lock_path(), lock::DEFAULT_TIMEOUT)?;
     apply_selection_with(config, user_config, names, list_installed_packages)
 }
 
@@ -1055,13 +910,14 @@ fn apply_selection_with(
     Ok(json!({
         "mode": "manual",
         "selected": unique.len(),
-        "outcome": outcome_value(&outcome),
+        "outcome": outcome.to_json(),
         "selection": config.target_selection.display().to_string(),
     }))
 }
 
 /// 切换目标模式并立即应用；任一步失败均保持原配置不变。
 pub(crate) fn switch_mode(config: &Config, user_config: &Path, mode: TargetMode) -> Result<Value> {
+    let _guard = lock::acquire(&config.lock_path(), lock::DEFAULT_TIMEOUT)?;
     switch_mode_with(config, user_config, mode, list_installed_packages)
 }
 
@@ -1103,45 +959,14 @@ fn switch_mode_with(
     outcome.log();
     Ok(json!({
         "mode": mode.label(),
-        "outcome": outcome_value(&outcome),
+        "outcome": outcome.to_json(),
     }))
-}
-
-fn outcome_value(outcome: &GenerateOutcome) -> Value {
-    match outcome {
-        GenerateOutcome::SkippedNoBackend => json!({ "state": "skipped", "reason": "no_backend" }),
-        GenerateOutcome::Unchanged {
-            package_count,
-            backend_count,
-        } => json!({
-            "state": "unchanged",
-            "packages": package_count,
-            "backends": backend_count,
-        }),
-        GenerateOutcome::Updated {
-            package_count,
-            backend_count,
-        } => json!({
-            "state": "updated",
-            "packages": package_count,
-            "backends": backend_count,
-        }),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn packages(names: &[&str]) -> Vec<PackageRecord> {
-        names
-            .iter()
-            .map(|name| PackageRecord {
-                name: (*name).into(),
-                uids: Vec::new(),
-            })
-            .collect()
-    }
+    use crate::backend::{omk, tricky};
 
     fn test_config(name: &str) -> (Config, PathBuf) {
         let root =
@@ -1151,6 +976,7 @@ mod tests {
             target_txt: root.join("tricky_store").join("target.txt"),
             teesim_config: root.join("teesim").join("config.json"),
             omk_injector_config: root.join("omk").join("injector.toml"),
+            keybox_dir: root.join("keybox"),
             ..Config::default()
         };
         (config, root)
@@ -1212,13 +1038,17 @@ mod tests {
         seed_omk(&config, original);
         let metadata = atomic_file::PreservedMetadata::read(&config.omk_injector_config).unwrap();
         let listing = "package:/data/app/a/base.apk=new.app uid:10001\n";
+        let first = generate_with(&config, || Ok(listing.into())).unwrap();
         assert!(matches!(
-            generate_with(&config, || Ok(listing.into())).unwrap(),
+            first,
             GenerateOutcome::Updated {
                 backend_count: 1,
                 ..
             }
         ));
+        let first_json = first.to_json();
+        assert_eq!(first_json["details"][0]["id"], json!("omk"));
+        assert_eq!(first_json["details"][0]["changed"], json!(true));
         let backup = PathBuf::from(format!(
             "{}.teeforge.bak",
             config.omk_injector_config.display()
@@ -1277,6 +1107,23 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlink_backend_config_aborts_before_scanning() {
+        use std::os::unix::fs::symlink;
+        let (mut config, root) = test_config("symlink-broken");
+        config.omk_enabled = true;
+        fs::create_dir_all(config.omk_injector_config.parent().unwrap()).unwrap();
+        let real = root.join("real.toml");
+        fs::write(&real, "scoop = []\n").unwrap();
+        symlink(&real, &config.omk_injector_config).unwrap();
+
+        let err = generate_with(&config, || panic!("broken backend must abort before scan"))
+            .expect_err("symlink omk config must fail");
+        assert!(err.to_string().contains("Oh My Keymint"), "{err}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn all_three_configuration_formats_share_one_scan() {
         let (mut config, root) = test_config("omk-three");
@@ -1303,6 +1150,8 @@ mod tests {
                 ..
             }
         ));
+        let json_val = result.to_json();
+        assert_eq!(json_val["details"].as_array().unwrap().len(), 3);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1312,15 +1161,15 @@ mod tests {
         seed_omk(&config, "scoop = []\n");
         let original = fs::read(&config.omk_injector_config).unwrap();
         let metadata = atomic_file::PreservedMetadata::read(&config.omk_injector_config).unwrap();
-        let mut omk = PendingUpdate::from_text(
-            "OMK",
-            &config.omk_injector_config,
+        let omk_update = PendingUpdate::from_text(
+            omk::ADAPTER.descriptor(),
+            config.omk_injector_config.clone(),
             Some(original.clone()),
             "scoop = ['new.app']\n".into(),
+            Some(metadata.clone()),
         );
-        omk.metadata = Some(metadata.clone());
         fs::write(&config.omk_injector_config, "scoop = ['external.app']\n").unwrap();
-        assert!(commit_updates(std::slice::from_ref(&omk)).is_err());
+        assert!(commit_updates(std::slice::from_ref(&omk_update)).is_err());
         assert!(
             fs::read_to_string(&config.omk_injector_config)
                 .unwrap()
@@ -1330,9 +1179,14 @@ mod tests {
         let other = root.join("other.txt");
         fs::write(&other, "old").unwrap();
         fs::create_dir(root.join("other.txt.bak")).unwrap();
-        let failing =
-            PendingUpdate::from_text("other", &other, Some(b"old".to_vec()), "new".into());
-        assert!(commit_updates(&[omk, failing]).is_err());
+        let failing = PendingUpdate::from_text(
+            tricky::ADAPTER.descriptor(),
+            other.clone(),
+            Some(b"old".to_vec()),
+            "new".into(),
+            None,
+        );
+        assert!(commit_updates(&[omk_update, failing]).is_err());
         assert_eq!(fs::read(&config.omk_injector_config).unwrap(), original);
         assert_eq!(
             atomic_file::PreservedMetadata::read(&config.omk_injector_config).unwrap(),
@@ -1380,138 +1234,6 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_bare_target_file_to_managed_block() {
-        let rendered = render_target_file("com.old\n", &packages(&["com.new"])).unwrap();
-        assert_eq!(
-            rendered,
-            "# BEGIN TeeForge-CD managed targets\ncom.new\n# END TeeForge-CD managed targets\n"
-        );
-    }
-
-    #[test]
-    fn preserves_custom_target_content_and_modes() {
-        let current = "# user config\ncom.keep!\n[custom.xml]\ncom.custom?\n";
-        let rendered = render_target_file(current, &packages(&["com.keep", "com.new"])).unwrap();
-        assert!(rendered.starts_with("# BEGIN TeeForge-CD managed targets\ncom.new\n"));
-        assert!(rendered.contains("# user config\ncom.keep!\n[custom.xml]\ncom.custom?\n"));
-        assert!(!rendered.contains("\ncom.keep\n"));
-    }
-
-    #[test]
-    fn managed_block_rebuilds_and_removes_uninstalled_packages() {
-        let current = "# BEGIN TeeForge-CD managed targets\ncom.old\n# END TeeForge-CD managed targets\n\ncom.user?\n";
-        let rendered = render_target_file(current, &packages(&["com.new"])).unwrap();
-        assert!(rendered.contains("com.new"));
-        assert!(!rendered.contains("com.old"));
-        assert!(rendered.contains("com.user?"));
-    }
-
-    #[test]
-    fn rejects_ambiguous_target_markers() {
-        assert!(
-            render_target_file(
-                "# BEGIN TeeForge-CD managed targets\ncom.a\n",
-                &packages(&["com.a"])
-            )
-            .is_err()
-        );
-        assert!(
-            render_target_file(
-                "# END TeeForge-CD managed targets\n# BEGIN TeeForge-CD managed targets\n",
-                &packages(&["com.a"])
-            )
-            .is_err()
-        );
-        assert!(
-            render_target_file(
-                "# BEGIN TeeForge-CD managed targets\n# END TeeForge-CD managed targets\n# BEGIN TeeForge-CD managed targets\n# END TeeForge-CD managed targets\n",
-                &packages(&["com.a"])
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn creates_and_updates_teeforge_profile_without_touching_others() {
-        let input = r#"{
-  "version": 1,
-  "unknown": {"keep": true},
-  "profiles": {
-    "default": {"keybox": "keybox.xml", "mode": "patch", "apps": ["com.default"]},
-    "other": {"keybox": "other.xml", "apps": ["com.claimed", "uid:10124"]}
-  }
-}"#;
-        let rendered = render_teesim_config(
-            input,
-            &[
-                PackageRecord {
-                    name: "com.claimed".into(),
-                    uids: vec![10124],
-                },
-                PackageRecord {
-                    name: "com.new".into(),
-                    uids: vec![10125],
-                },
-            ],
-        )
-        .unwrap();
-        let value: Value = serde_json::from_str(&rendered).unwrap();
-        let profiles = value["profiles"].as_object().unwrap();
-        assert_eq!(profiles["other"]["apps"][0], "com.claimed");
-        assert_eq!(profiles["teeforge"]["apps"], serde_json::json!(["com.new"]));
-        assert_eq!(profiles["teeforge"]["mode"], "patch");
-        assert_eq!(value["unknown"]["keep"], true);
-        assert_eq!(profiles["teeforge"][TEESIM_MARKER], true);
-    }
-
-    #[test]
-    fn rejects_unmarked_teeforge_profile_and_invalid_apps() {
-        let unmarked = r#"{"version":1,"profiles":{"default":{"apps":[]},"teeforge":{"apps":[]}}}"#;
-        assert!(render_teesim_config(unmarked, &packages(&["com.a"])).is_err());
-        let invalid = r#"{"version":1,"profiles":{"default":{"apps":"bad"}}}"#;
-        assert!(render_teesim_config(invalid, &packages(&["com.a"])).is_err());
-        let invalid_managed = r#"{"version":1,"profiles":{"default":{"apps":[]},"teeforge":{"_teeforgeManaged":true,"apps":"bad"}}}"#;
-        assert!(render_teesim_config(invalid_managed, &packages(&["com.a"])).is_err());
-    }
-
-    #[test]
-    fn claims_only_primary_user_packages_and_matching_uids() {
-        let input = r#"{
-  "version": 1,
-  "profiles": {
-    "default": {"apps": ["com.primary@0", "com.work@10", "uid:10101"]}
-  }
-}"#;
-        let rendered = render_teesim_config(
-            input,
-            &[
-                PackageRecord {
-                    name: "com.primary".into(),
-                    uids: vec![10001],
-                },
-                PackageRecord {
-                    name: "com.work".into(),
-                    uids: vec![10002],
-                },
-                PackageRecord {
-                    name: "com.uid".into(),
-                    uids: vec![10101, 10103],
-                },
-                PackageRecord {
-                    name: "com.free".into(),
-                    uids: vec![10102],
-                },
-            ],
-        )
-        .unwrap();
-        let value: Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(
-            value["profiles"]["teeforge"]["apps"],
-            serde_json::json!(["com.work", "com.free"])
-        );
-    }
-
-    #[test]
     fn no_compatible_backend_is_a_successful_noop() {
         let (config, root) = test_config("no-backend");
         let outcome = generate_with(&config, || panic!("package command must not run"))
@@ -1532,13 +1254,14 @@ mod tests {
         let listing = "package:/data/app/example/base.apk=com.example.app uid:10123\npackage:/data/app/user/base.apk=com.user uid:10124\n";
 
         let updated = generate_with(&config, || Ok(listing.to_owned())).expect("update target");
-        assert_eq!(
+        assert!(matches!(
             updated,
             GenerateOutcome::Updated {
                 package_count: 2,
-                backend_count: 1
+                backend_count: 1,
+                ..
             }
-        );
+        ));
         assert!(updated.message().contains("目标配置更新完成"));
         let rendered = fs::read_to_string(&config.target_txt).expect("read updated target");
         assert!(rendered.contains("com.example.app"));
@@ -1548,13 +1271,14 @@ mod tests {
         let backup_before = fs::read(&backup).expect("first update creates backup");
 
         let unchanged = generate_with(&config, || Ok(listing.to_owned())).expect("repeat target");
-        assert_eq!(
+        assert!(matches!(
             unchanged,
             GenerateOutcome::Unchanged {
                 package_count: 2,
-                backend_count: 1
+                backend_count: 1,
+                ..
             }
-        );
+        ));
         assert!(unchanged.message().contains("目标配置已是最新，无需写入"));
         assert_eq!(fs::read(&backup).expect("backup remains"), backup_before);
         let _ = fs::remove_dir_all(root);
@@ -1593,21 +1317,23 @@ mod tests {
         let listing = "package:/data/app/example/base.apk=com.example.app uid:10123\n";
 
         let updated = generate_with(&config, || Ok(listing.to_owned())).expect("update both");
-        assert_eq!(
+        assert!(matches!(
             updated,
             GenerateOutcome::Updated {
                 package_count: 1,
-                backend_count: 2
+                backend_count: 2,
+                ..
             }
-        );
+        ));
         let unchanged = generate_with(&config, || Ok(listing.to_owned())).expect("repeat both");
-        assert_eq!(
+        assert!(matches!(
             unchanged,
             GenerateOutcome::Unchanged {
                 package_count: 1,
-                backend_count: 2
+                backend_count: 2,
+                ..
             }
-        );
+        ));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1616,13 +1342,14 @@ mod tests {
         let (config, root) = test_config("empty-and-error");
         fs::create_dir_all(config.target_txt.parent().unwrap()).expect("create target directory");
         let empty = generate_with(&config, || Ok(String::new())).expect("empty listing is valid");
-        assert_eq!(
+        assert!(matches!(
             empty,
             GenerateOutcome::Updated {
                 package_count: 0,
-                backend_count: 1
+                backend_count: 1,
+                ..
             }
-        );
+        ));
 
         let error = generate_with(&config, || Err(TfError::new("mock command failure")))
             .expect_err("command error must propagate");
@@ -1730,20 +1457,5 @@ mod tests {
         assert!(!rendered.contains("com.b"));
 
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn render_target_file_preserves_leading_user_lines_and_strips_separator_after_end() {
-        let current = "\n# header comment\n# BEGIN TeeForge-CD managed targets\ncom.old\n# END TeeForge-CD managed targets\n\ncom.user?\n";
-        let rendered = render_target_file(current, &packages(&["com.new"])).unwrap();
-        assert_eq!(
-            rendered,
-            "# BEGIN TeeForge-CD managed targets\ncom.new\n# END TeeForge-CD managed targets\n\n\n# header comment\ncom.user?\n"
-        );
-        // 再次渲染必须幂等。
-        assert_eq!(
-            render_target_file(&rendered, &packages(&["com.new"])).unwrap(),
-            rendered
-        );
     }
 }

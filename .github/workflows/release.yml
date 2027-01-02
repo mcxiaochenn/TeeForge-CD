@@ -60,6 +60,18 @@ jobs:
           components: clippy, rustfmt
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
+      - name: Cache Cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
       - name: Determine version
         id: version
         env:
@@ -84,25 +96,41 @@ jobs:
       - name: Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Rust lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Rust lint (host + 4 Android ABIs)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          for TARGET in aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android; do
+            cargo clippy -p teeforge -p teeforge-hide --target "$TARGET" --locked -- -D warnings
+          done
 
       - name: Host tests
         run: cargo test --workspace --locked
+
+      - name: Keybox publish gates
+        run: |
+          cargo build --locked -p teeforge --bin teeforge
+          python3 -m unittest discover -s .github/scripts -p test_keybox_sync.py -v
 
       - name: Build
         env:
           VERSION: ${{ steps.version.outputs.version }}
           VERSION_CODE: ${{ steps.version.outputs.versionCode }}
         run: |
-          # 打包
+          # 打包（内部自动执行 WebUI typecheck 与构建）
           chmod +x package.sh
           ./package.sh
 
-      - name: Verify outputs
+      - name: Verify outputs and generate SHA256SUMS
+        id: checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           cargo run --locked -p xtask -- verify
           (cd out/build/teeforge_cd && sha256sum -c .sha256)
+          test "$(stat -c%s "out/teeforge_cd-${VERSION}.zip")" -le 6291456
+          (cd out && sha256sum "teeforge_cd-${VERSION}.zip" teeforge-* > SHA256SUMS)
+          ZIP_SHA256=$(sha256sum "out/teeforge_cd-${VERSION}.zip" | awk '{print $1}')
+          echo "zipSha256=$ZIP_SHA256" >> "$GITHUB_OUTPUT"
 
       - name: Generate changelog
         id: changelog
@@ -110,9 +138,11 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           VERSION_CODE: ${{ steps.version.outputs.versionCode }}
           COMMIT_SHA: ${{ github.sha }}
+          ZIP_SHA256: ${{ steps.checksums.outputs.zipSha256 }}
         run: |
-          # 获取上一个 tag Get previous tag
-          PREV_TAG=$(git tag --sort=-creatordate | head -2 | tail -1)
+          # 按拓扑可达性查找最近祖先 tag，同时兼容 tag 触发与 workflow_dispatch 手动发版。
+          # Find the nearest ancestor tag topologically so both tag push and workflow_dispatch work.
+          PREV_TAG=$(git describe --tags --abbrev=0 --exclude "$VERSION" HEAD 2>/dev/null || true)
 
           # 写入 Release body 用的 changelog Write release changelog
           cat > /tmp/CHANGELOG.md << EOF
@@ -122,6 +152,7 @@ jobs:
           - Version: \`${VERSION}\`
           - Version Code: \`${VERSION_CODE}\`
           - Commit: \`${COMMIT_SHA}\`
+          - ZIP SHA-256: \`${ZIP_SHA256}\`
 
           ### 更新内容 Changes
           EOF
@@ -133,32 +164,34 @@ jobs:
           cat >> /tmp/CHANGELOG.md << EOF
 
           ### 安装 Installation
-          1. 下载 \`teeforge_cd-${VERSION}.zip\`
-          2. 在 Magisk/KernelSU 中安装
+          1. 下载 \`teeforge_cd-${VERSION}.zip\` 并校验 \`SHA256SUMS\`
+          2. 在 Magisk/KernelSU/APatch 中安装
 
           ### 下载 Download
           | 文件 File | 说明 Description |
           |----------|-----------------|
-          | teeforge_cd-${VERSION}.zip | Magisk/KernelSU 模块安装包 |
+          | teeforge_cd-${VERSION}.zip | Magisk/KernelSU/APatch 模块安装包 |
+          | SHA256SUMS | 发布产物 SHA-256 校验清单 |
           | teeforge-\<abi\> | 四架构独立二进制（调试用）|
           EOF
 
-          # 同时更新仓库中的 CHANGELOG.md（供 CDN 访问）
-          # Also update repo CHANGELOG.md (for CDN access)
-          cat > CHANGELOG.md << EOF
+          # 写入 CDN 用的 changelog 到临时文件，避免污染工作区根目录。
+          # Write CDN changelog to /tmp so the working tree stays clean.
+          cat > /tmp/CDN_CHANGELOG.md << EOF
           ## TeeForge-CD ${VERSION}
 
           ### 构建信息 Build Info
           - Version: \`${VERSION}\`
           - Version Code: \`${VERSION_CODE}\`
           - Commit: \`${COMMIT_SHA}\`
+          - ZIP SHA-256: \`${ZIP_SHA256}\`
 
           ### 更新内容 Changes
           EOF
           if [ -z "$PREV_TAG" ] || [ "$PREV_TAG" = "$VERSION" ]; then
-            git log --oneline --no-decorate | head -20 | sed 's/^/- /' >> CHANGELOG.md
+            git log --oneline --no-decorate | head -20 | sed 's/^/- /' >> /tmp/CDN_CHANGELOG.md
           else
-            git log "${PREV_TAG}..HEAD" --oneline --no-decorate | sed 's/^/- /' >> CHANGELOG.md
+            git log "${PREV_TAG}..HEAD" --oneline --no-decorate | sed 's/^/- /' >> /tmp/CDN_CHANGELOG.md
           fi
 
       - name: Create Release
@@ -169,6 +202,7 @@ jobs:
           body_path: /tmp/CHANGELOG.md
           files: |
             out/teeforge_cd-${{ steps.version.outputs.version }}.zip
+            out/SHA256SUMS
             out/teeforge-*
           draft: false
           prerelease: false
@@ -178,6 +212,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           VERSION_CODE: ${{ steps.version.outputs.versionCode }}
           COMMIT_HASH: ${{ steps.version.outputs.commitHash }}
+          ZIP_SHA256: ${{ steps.checksums.outputs.zipSha256 }}
           WORKSPACE: ${{ github.workspace }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -186,21 +221,27 @@ jobs:
           git clone --branch page --single-branch "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" /tmp/page_push
           cd /tmp/page_push
 
-          # 删除旧版本 zip，只保留最新 Release.zip Remove old versioned zips
+          # 删除旧版本 zip，只保留最新镜像 Remove old versioned zips
           git rm -f files/teeforge_cd-*.zip 2>/dev/null || true
 
           # 准备 CDN 文件 Prepare CDN files
           mkdir -p files/update
-          cp "${WORKSPACE}/CHANGELOG.md" files/CHANGELOG.md
-          # 固定名覆盖推送，避免 page 分支积累旧版本 Fixed name to avoid accumulation
+          cp /tmp/CDN_CHANGELOG.md files/CHANGELOG.md
+          cp "${WORKSPACE}/out/SHA256SUMS" files/SHA256SUMS
+          # 固定名镜像仍同步，供手动下载兜底
           cp "${WORKSPACE}/out/teeforge_cd-${VERSION}.zip" files/teeforge_cd-Release.zip
 
-          # 生成 release.json（供 KernelSU / Magisk / APatch 管理器内置更新使用）
+          # 稳定版 updateJson 仍托管于自建 CDN（page 分支）以兼顾访问可达性，zipUrl 指向 GitHub Release 资产；
+          # 注意：Magisk / KernelSU / APatch 管理器不会自动校验 updateJson 中的 sha256，且该 JSON 本身
+          # 来自 page 分支，因此 sha256 仅用于人工核验（对照 Release SHA256SUMS），不构成防 CDN 篡改保证。
+          # Keep updateJson on the CDN for reachability with zipUrl pointing to the GitHub Release asset.
+          # Managers do not verify the `sha256` field; it is informational for manual verification only.
           cat > files/update/release.json << EOF
           {
             "versionCode": $VERSION_CODE,
             "version": "$VERSION",
-            "zipUrl": "https://teeforge.mcxiaochen.top/files/teeforge_cd-Release.zip",
+            "zipUrl": "https://github.com/${REPO}/releases/download/${VERSION}/teeforge_cd-${VERSION}.zip",
+            "sha256": "$ZIP_SHA256",
             "changelog": "https://teeforge.mcxiaochen.top/files/CHANGELOG.md"
           }
           EOF

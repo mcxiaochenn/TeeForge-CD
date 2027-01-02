@@ -1,4 +1,5 @@
 mod atomic_file;
+mod backend;
 mod cli;
 mod config;
 mod description;
@@ -7,8 +8,8 @@ mod info;
 mod json;
 mod keybox;
 mod keybox_format;
+mod lock;
 mod logging;
-mod omk;
 mod process;
 mod rkp;
 mod rootdetect;

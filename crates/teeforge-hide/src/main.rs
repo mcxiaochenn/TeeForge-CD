@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 const DEFAULT_CONFIG: &str = "/data/adb/teeforge/config.conf";
 const STATE_FILE: &str = "/data/adb/teeforge/hide-state";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// early 阶段在 post-fs-data 同步阻塞开机，设定严格全局时限兜底；late 阶段放宽至 30s。
+/// Enforce a strict global budget in synchronous early boot; allow a wider budget in late stage.
+const EARLY_STAGE_BUDGET: Duration = Duration::from_secs(15);
+const LATE_STAGE_BUDGET: Duration = Duration::from_secs(30);
 const MAX_FAILURE_LINES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +58,13 @@ fn main() {
     process::exit(run());
 }
 
+fn state_file_for(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from(STATE_FILE), |dir| dir.join("hide-state"))
+}
+
 fn run() -> i32 {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
@@ -63,9 +74,10 @@ fn run() -> i32 {
             return 2;
         }
     };
+    let state_path = state_file_for(&args.config);
 
     if args.status {
-        match fs::read_to_string(STATE_FILE) {
+        match fs::read_to_string(&state_path) {
             Ok(body) => print!("{body}"),
             Err(_) => println!("没有状态记录 [no state recorded]"),
         }
@@ -75,7 +87,11 @@ fn run() -> i32 {
     let config = config::HideConfig::load(&args.config);
     if !config.enabled {
         log(Level::Info, "弱隐 BL 已关闭 [Weak BL hiding disabled]");
-        write_state(&format!("stage={} disabled", args.stage.label()), &[]);
+        write_state(
+            &state_path,
+            &format!("stage={} disabled", args.stage.label()),
+            &[],
+        );
         return 0;
     }
 
@@ -83,7 +99,13 @@ fn run() -> i32 {
         wait_for_boot();
     }
 
-    let dump = match resetprop::dump() {
+    let deadline = Instant::now()
+        + match args.stage {
+            Stage::Early => EARLY_STAGE_BUDGET,
+            Stage::Late => LATE_STAGE_BUDGET,
+        };
+
+    let dump = match resetprop::dump(Some(deadline)) {
         Ok(dump) => dump,
         Err(error) => {
             log(
@@ -91,6 +113,7 @@ fn run() -> i32 {
                 format!("无法读取系统属性 [cannot read system properties]: {error}"),
             );
             write_state(
+                &state_path,
                 &format!("stage={} error=read-properties", args.stage.label()),
                 &[error],
             );
@@ -99,6 +122,9 @@ fn run() -> i32 {
     };
 
     let plan = props::plan(&config, &dump.entries);
+    for warning in &plan.warnings {
+        log(Level::Warn, warning);
+    }
 
     if args.dry_run {
         for assignment in &plan.assignments {
@@ -127,28 +153,65 @@ fn run() -> i32 {
         );
         log(Level::Error, &reason);
         write_state(
+            &state_path,
             &format!("stage={} error=resetprop-unavailable", args.stage.label()),
             &[reason],
         );
         return 1;
     }
 
-    let outcome = plan.execute(&tool, args.verbose);
+    let outcome = plan.execute(&tool, args.verbose, Some(deadline));
     if let Some(reason) = &outcome.tool_unavailable {
         log(
             Level::Error,
             format!("resetprop 不可用 [resetprop unavailable]: {reason}"),
         );
         write_state(
+            &state_path,
             &format!("stage={} error=resetprop-unavailable", args.stage.label()),
             std::slice::from_ref(reason),
         );
         return 1;
     }
 
-    let mismatches = verify(&plan);
-
     let uptime = log::uptime_secs().map_or_else(|| "?".to_string(), |value| format!("{value}s"));
+    if let Some(reason) = &outcome.aborted {
+        // 触发全局时限或连续超时熔断时跳过回读 dump，避免继续阻塞开机。
+        // Skip readback dump after deadline/circuit-breaker abort so boot is not delayed further.
+        let summary = format!(
+            "stage={} source={} entries={} applied={} skipped={} missing={} failed={} removed={} absent={} aborted=1 up={uptime}",
+            args.stage.label(),
+            dump.source,
+            dump.entries.len(),
+            outcome.applied,
+            outcome.skipped,
+            outcome.missing,
+            outcome.failed,
+            outcome.removed,
+            outcome.absent,
+        );
+        write_state(&state_path, &summary, std::slice::from_ref(reason));
+        log(
+            Level::Warn,
+            format!(
+                "弱隐 BL 提前中止 [Weak BL hiding aborted]: {reason}（阶段 {}：写入 {}、跳过 {}、删除 {}、失败 {}，开机 {uptime}）",
+                args.stage.label(),
+                outcome.applied,
+                outcome.skipped,
+                outcome.removed,
+                outcome.failed,
+            ),
+        );
+        for failure in outcome.failures.iter().take(MAX_FAILURE_LINES) {
+            log(Level::Warn, failure);
+        }
+        return if args.strict { 1 } else { 0 };
+    }
+
+    let mismatches = verify(&plan, Some(deadline));
+
+    // hide-state 保留完整 k=v 供 --status 与机器排查；INFO 日志输出面向用户的简洁人话摘要。
+    // Keep full k=v metrics in hide-state for --status; emit human-readable counts in INFO logs.
     let summary = format!(
         "stage={} source={} entries={} applied={} skipped={} missing={} failed={} removed={} absent={} verify_failed={} up={uptime}",
         args.stage.label(),
@@ -162,14 +225,35 @@ fn run() -> i32 {
         outcome.absent,
         mismatches.len()
     );
-    write_state(&summary, &mismatches);
+    write_state(&state_path, &summary, &mismatches);
+
+    let human_summary = format!(
+        "阶段 {}：写入 {}、跳过 {}、删除 {}、失败 {}（开机 {uptime}）[stage={}: applied={}, skipped={}, removed={}, failed={}, up={uptime}]",
+        args.stage.label(),
+        outcome.applied,
+        outcome.skipped,
+        outcome.removed,
+        outcome.failed,
+        args.stage.label(),
+        outcome.applied,
+        outcome.skipped,
+        outcome.removed,
+        outcome.failed,
+    );
+    if args.verbose {
+        log(Level::Debug, format!("统计详情 [metrics] {summary}"));
+    }
 
     if !mismatches.is_empty() {
         // 写完回读不一致：属性被拒、被覆盖，或工具其实没有生效。
         // Write-then-read mismatch: rejected, overwritten, or the tool never took effect.
         log(
             Level::Warn,
-            format!("弱隐 BL 写入未生效 [weak BL write did not stick] {summary}"),
+            format!(
+                "弱隐 BL 回读发现 {} 项未生效，{human_summary} [{} readback mismatches]",
+                mismatches.len(),
+                mismatches.len()
+            ),
         );
         for item in mismatches.iter().take(MAX_FAILURE_LINES) {
             log(
@@ -183,7 +267,7 @@ fn run() -> i32 {
     if outcome.failed == 0 {
         log(
             Level::Info,
-            format!("弱隐 BL 完成 [Weak BL hiding done] {summary}"),
+            format!("弱隐 BL 完成（{human_summary}）[Weak BL hiding done]"),
         );
         return 0;
     }
@@ -192,7 +276,7 @@ fn run() -> i32 {
     // A single rejected property is common and recoverable; it must not fail the whole run.
     log(
         Level::Warn,
-        format!("弱隐 BL 部分完成 [Weak BL hiding partially applied] {summary}"),
+        format!("弱隐 BL 部分完成（{human_summary}）[Weak BL hiding partially applied]"),
     );
     for failure in outcome.failures.iter().take(MAX_FAILURE_LINES) {
         log(Level::Warn, failure);
@@ -212,8 +296,8 @@ fn run() -> i32 {
 
 /// 回读校验：检查本轮写过的属性（含值不符与属性消失）以及应删除的属性是否仍残留。
 /// Readback check: verifies written properties (mismatch or vanished) and ensures deleted properties are gone.
-fn verify(plan: &props::Plan) -> Vec<String> {
-    let Ok(after) = resetprop::dump() else {
+fn verify(plan: &props::Plan, deadline: Option<Instant>) -> Vec<String> {
+    let Ok(after) = resetprop::dump(deadline) else {
         return vec!["写入后无法回读 [cannot re-read properties after writing]".to_owned()];
     };
     verify_against(plan, &after.entries)
@@ -248,8 +332,8 @@ fn verify_against(plan: &props::Plan, after: &[(String, String)]) -> Vec<String>
     mismatches
 }
 
-fn write_state(summary: &str, verify_lines: &[String]) {
-    let _ = write_state_to(Path::new(STATE_FILE), summary, verify_lines);
+fn write_state(path: &Path, summary: &str, verify_lines: &[String]) {
+    let _ = write_state_to(path, summary, verify_lines);
 }
 
 /// 同目录临时文件 + fsync + rename 原子写入状态文件，避免半写入或崩溃损坏。
@@ -270,16 +354,24 @@ fn write_state_to(path: &Path, summary: &str, verify_lines: &[String]) -> std::i
         .unwrap_or_else(|| "hide-state".to_owned());
     for attempt in 0..32u32 {
         let temp = parent.join(format!(".{name}.tmp.{}.{attempt}", process::id()));
-        let mut file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&temp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         };
         let result = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             file.write_all(body.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -383,12 +475,7 @@ fn wait_for_boot() {
 }
 
 fn boot_completed() -> bool {
-    std::process::Command::new("getprop")
-        .arg("sys.boot_completed")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "1")
+    resetprop::get_single("sys.boot_completed").as_deref() == Some("1")
 }
 
 #[cfg(test)]
@@ -460,6 +547,7 @@ mod tests {
             ],
             missing: Vec::new(),
             absent_deletes: 0,
+            warnings: Vec::new(),
         };
         let after = vec![
             // 匹配
@@ -507,8 +595,9 @@ mod tests {
             deletes: vec!["ro.build.selinux".into()],
             missing: Vec::new(),
             absent_deletes: 0,
+            warnings: Vec::new(),
         };
-        let outcome = plan.execute(Path::new("teeforge-missing-resetprop"), false);
+        let outcome = plan.execute(Path::new("teeforge-missing-resetprop"), false, None);
         assert!(outcome.tool_unavailable.is_some());
         // 首条就因工具不可用中止，不会重复失败全部条目。
         assert_eq!(outcome.failed, 1);

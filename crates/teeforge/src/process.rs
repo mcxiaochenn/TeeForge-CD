@@ -10,35 +10,21 @@ use std::time::{Duration, Instant};
 
 const MAX_STDERR_CHARS: usize = 512;
 const MAX_CAPTURED_STDERR_BYTES: usize = 16 * 1024;
-const WAIT_INTERVAL: Duration = Duration::from_millis(10);
+const WAIT_INITIAL_INTERVAL: Duration = Duration::from_millis(10);
+const WAIT_MAX_INTERVAL: Duration = Duration::from_millis(50);
 
 /// 探测各 Root 管理器内置的 busybox 路径，供下载器与 RKP 客户端共用。
 /// Discover bundled busybox binaries from installed root managers for shared HTTP fallback.
 pub(crate) fn manager_busybox_paths() -> Vec<(PathBuf, &'static str)> {
-    [
-        ("/data/adb/ksu/bin/busybox", "KernelSU busybox"),
-        ("/data/adb/ap/bin/busybox", "APatch busybox"),
-        ("/data/adb/magisk/busybox", "Magisk busybox"),
-    ]
-    .into_iter()
-    .filter_map(|(path, label)| {
-        let candidate = Path::new(path);
-        candidate
-            .is_file()
-            .then(|| (candidate.to_path_buf(), label))
-    })
-    .collect()
-}
-
-pub(crate) fn output<I, S>(program: &str, args: I) -> Result<Output>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| TfError::from(e).context(program))
+    crate::rootdetect::ROOT_MANAGERS
+        .iter()
+        .filter_map(|manager| {
+            let candidate = Path::new(manager.busybox_path);
+            candidate
+                .is_file()
+                .then(|| (candidate.to_path_buf(), manager.busybox_label))
+        })
+        .collect()
 }
 
 struct BoundedRead {
@@ -135,6 +121,7 @@ pub(crate) fn run_bounded(
     let stderr_reader =
         thread::spawn(move || read_bounded(stderr, MAX_CAPTURED_STDERR_BYTES, None));
     let started = Instant::now();
+    let mut poll_interval = WAIT_INITIAL_INTERVAL;
 
     let status = loop {
         if stdout_overflow.load(Ordering::Acquire) {
@@ -149,7 +136,8 @@ pub(crate) fn run_bounded(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() < timeout => {
-                thread::sleep(WAIT_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
+                thread::sleep(poll_interval.min(timeout.saturating_sub(started.elapsed())));
+                poll_interval = (poll_interval * 2).min(WAIT_MAX_INTERVAL);
             }
             Ok(None) => {
                 let _ = child.kill();

@@ -1,5 +1,38 @@
 # 可复用踩坑记录
 
+## 2027-01-02：跨层超时级联、锁覆盖网络 I/O、能力缓存污染与前端乐观切换
+
+- 范围：`crates/teeforge-hide/`、`crates/teeforge/src/{lock,keybox,rkp/mod,rkp/server}.rs`、`.github/workflows/{release,dev}.yml`、`webroot/src/{lib/ksu.ts,lib/api.ts,pages/TargetPage.vue}`。
+- 现象与根因：
+  1. **单属性失败污染整轮 `-n` 能力缓存**：`resetprop::set` 对任意非 `persist.*` 属性 `-n` 失败、无 `-n` 成功即缓存不支持 `-n`，但失败可能是单属性 SELinux 拒绝或超时，缓存后导致后续全部无 `-n` 写入且整轮 `persist.*` 被跳过。
+  2. **同步开机阶段缺少全局时限**：`teeforge-hide --stage early` 只有单步超时，属性服务挂起时 `dump`×2 + 40+ 条属性串行写入 + `verify` 最坏可同步阻塞开机 2 分钟级。
+  3. **跨进程锁覆盖联网/签发且传输重试级联未收口**：`flock` 30 秒等待短于弱网 Keybox/RKP 持锁时长；同时 Keybox 与 RKP 在传输错误时逐工具串行重复超时，RKP 还整轮重试 2 次，断网黑洞下可阻塞数分钟。
+  4. **`updateJson` `sha256` 存在错误安全结论**：Root 管理器不校验 `updateJson` 中的 `sha256`，且 `updateJson` 本身来自 CDN/`page` 分支，不能宣称其可防止 CDN 篡改。
+  5. **WebUI 回退超时过短与 `TargetPage` 吞错隐患**：`callStream` 回退 `exec` 时沿用 60 秒硬超时，弱网长命令易被前端误杀；`TargetPage` 切 `manual` 先改 `mode` 再 `load()` 且 `load()` 吞异常，失败时以 `auto` 全量列表保持解锁，误点应用会覆写历史选集。
+- 正确处理：
+  1. `resetprop -n` 仅在输出明确 usage/unknown-option 错误且当前状态为 `UNKNOWN` 时缓存不支持 `-n`，超时不回退也不改缓存；为 `teeforge-hide` 增加阶段全局时限（early 15s / late 30s）与连续 2 次超时熔断，触发熔断或超限时跳过回读。
+  2. 远程 Keybox 下载与 RKP 联网/TA 签发全部移出 `flock`，仅本地读取 RKP 产物和落盘写操作持锁；锁文件使用 `O_NOFOLLOW | O_NONBLOCK` 并校验普通文件。
+  3. Keybox 与 RKP 传输层区分 `ToolUnavailable`（缺二进制/缺库/不支持选项）与真实 `Transport`（超时/DNS/断网/非 404 HTTP），后者立即快速失败且不再跨工具级联，并为单次请求加上总时限（Keybox 25s / RKP 35s）。
+  4. 降级工作流注释与 `ARCHITECTURE.md` 中的 `updateJson` `sha256` 说明为“仅用于人工核验”。
+  5. `ksu.exec` 支持可选超时，`callStream` 回退 `exec` 为 Keybox（120s）/ RKP（180s）与目标写入（90s）使用更长超时；`TargetPage` 引入 `selectionSynced` 门控并让 `load()` 返回状态，切 `manual` 后 `load()` 失败立即回滚 `mode` 并禁用编辑与应用，提供重试入口。
+- 验证方式：主机 `cargo test --workspace --locked`（含缓存防污染、连续超时熔断、全局 deadline、锁外下载/签发、`O_NOFOLLOW` 拒软链、传输快速失败与预算截止单测）、主机 + 四 Android ABI `clippy -D warnings`、`cargo fmt --check`、WebUI `typecheck + build` 与全部 Shell `sh -n` 均通过。
+- 防止复发：外部能力探测必须按明确诊断特征分类后再缓存；所有串行循环与重试链路必须有总预算与熔断；跨进程锁只包裹本地状态提交，不包裹网络或长阻塞 IPC；安全边界注释必须与实际校验方对齐；前端状态切换须在异步数据拉取成功后提交。
+- 状态：已修复（本轮自动化验证通过）。
+
+## 2027-01-02：`--rootdetect` 写盘副作用、`RkpPage` 错误码短路与 `dump_resetprop` 回退格式错配
+
+- 范围：`module/customize.sh` + `crates/teeforge/src/cli.rs`、`webroot/src/pages/RkpPage.vue`、`crates/teeforge-hide/src/resetprop.rs`。
+- 现象与根因：
+  1. **全新安装必报“无配置文件，清除目录”**：`customize.sh` 在检查 `-d /data/adb/teeforge` 之前先执行 `teeforge --rootdetect`，后者默认向 `/data/adb/teeforge/sys.conf` 落盘并 `create_dir_all`，导致每次全新安装都触发已有目录分支并删目录重建。
+  2. **RKP 全部 13 条 TA 错误码解释失效**：`explain.rs` 对所有 TA 错误码统一附加 `.with_hint("rkp.ta.status")`，而 `RkpPage.vue` 先判断 `hint` 再查 `rkp.code.<code>`，导致全部 `rkp.code.*` 永远被短路；同时 3 个 Rust `with_hint` 在三语字典中断链。
+  3. **`teeforge-hide::dump_resetprop()` 回退必失败**：标准 Magisk/KernelSU/APatch `resetprop` 无参输出为 `[k]: [v]`，但 `dump_resetprop()` 只按 `k=v` 解析，`getprop` 失败后回退必定解析为空；且 `xtask` 覆盖 `NPM_CONFIG_CACHE` 导致 CI npm 缓存完全失效。
+- 正确处理：
+  1. 新增 `--rootdetect --no-save` 供安装脚本只读探测；无参数执行 `teeforge` 也保持零写副作用。
+  2. `RkpPage.vue` 改为优先查 `rkp.code.<code>` 再回退 `hint`；补齐 3 个缺失 `hint` 键，并在 Rust 单测中增加 `with_hint()` ↔ 三语字典键/占位符一致性与零死键门禁。
+  3. `dump_resetprop()` 同时兼容 `[k]: [v]`（含跨行值）与 `k=v`，并为所有属性命令加超时保护与 `-n` 能力缓存（`persist.*` 绝不回退为不带 `-n`）；`xtask` 仅在非 CI 且未设置 `NPM_CONFIG_CACHE` 时指定本地缓存目录。
+- 防止复发：审查安装流程时走通全新/升级完整执行流并检查每步副作用；跨层错误码/i18n 键用自动化单测锁死；所有回退链路必须用真实格式样例单测覆盖。
+- 状态：已修复（本轮自动化验证通过，待真机实测）。
+
 ## 2026-11-21：上游删除可选状态文件，Keybox Sync 确定性 404
 
 - 范围：`.github/workflows/keybox-sync.yml` 的 Keybox Sync 定时任务。

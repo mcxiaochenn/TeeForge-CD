@@ -37,7 +37,22 @@ watch(
 
 function setMode(value: string) {
   mode.value = value;
-  document.documentElement.setAttribute('data-mode', value);
+  const root = document.documentElement;
+  root.setAttribute('data-mode', value);
+  root.classList.remove('light', 'dark');
+  if (value === 'light' || value === 'dark') {
+    root.classList.add(value);
+  }
+  const color = value === 'dark' ? '#0c1211' : value === 'light' ? '#eef2f1' : '';
+  document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
+    if (color) {
+      meta.setAttribute('content', color);
+    } else if (meta.getAttribute('media')?.includes('dark')) {
+      meta.setAttribute('content', '#0c1211');
+    } else {
+      meta.setAttribute('content', '#eef2f1');
+    }
+  });
   localStorage.setItem('tf-theme', JSON.stringify({ theme: 'material', mode: value }));
 }
 

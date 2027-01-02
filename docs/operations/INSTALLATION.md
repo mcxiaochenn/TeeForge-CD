@@ -2,18 +2,15 @@
 
 ## 安装顺序
 
-`customize.sh` 的主要顺序：
+`customize.sh` 采用 5 步纯 ASCII 分级日志（`[1/5]`…`[5/5]`，`[OK]`/`[INFO]`/`[SKIP]`/`[WARN]`/`[FAIL]`，无 ANSI 转义码），主要顺序：
 
-1. 读取并执行 `.sha256` 完整性校验；清单缺失或任一文件异常立即中止。
-2. 读取 `ro.product.cpu.abi`，选定 `runtime/<abi>/`。
-3. 校验 `teeforge` 与 `teeforge-hide` 的 ELF machine，复制并扁平化为 `runtime/teeforge`、`runtime/teeforge-hide`，删除其他 ABI 目录。
-4. 检测 Root 方法和版本。
-5. 询问是否保留已有 `/data/adb/teeforge/` 配置，超时默认保留。
-6. 全架构使用 standard resetprop；检测 OMK 模块并固化启用状态，待更新目录优先，禁用或待卸载时关闭。
-7. 生成 `sys.conf`，只在不存在时生成用户 `config.conf`。
-8. 在所有递归权限设置之后重新授予 `runtime/` 下两个二进制执行权限。
+1. **[1/5] 完整性校验**：读取并执行 `verify.sh` 校验 `.sha256`（拒绝绝对路径与 `..` 穿越）；清单缺失或任一文件异常由 `customize.sh` 统一中止一次。
+2. **[2/5] 环境与运行时**：读取 `ro.product.cpu.abi`，校验 `runtime/<abi>/{teeforge,teeforge-hide}` 的 ELF machine，扁平化为 `runtime/teeforge`、`runtime/teeforge-hide` 并删除其他 ABI 目录；以只读模式调用 `teeforge --rootdetect --no-save` 检测 Root 方式和版本（不提前建目录）。
+3. **[3/5] 配置与数据目录**：检查是否已存在 `/data/adb/teeforge/`；升级时区分音量+保留、音量-清空、超时默认保留与音量键不可用兜底；首次安装直接创建目录与默认 `config.conf`（展示人性化调试日志开关说明）。
+4. **[4/5] 探测兼容后端**：清晰报告 Tricky Store / TEESimulator-RS、TEESimulator 与 Oh My Keymint (OMK) 的检测状态（OMK 区分未安装 / 已禁用 / 待卸载 / 已启用，待更新目录优先），写入不含废弃死键的 `sys.conf`。
+5. **[5/5] 权限设置**：递归设置模块权限并授予 `runtime/` 执行权限。
 
-不支持的 ABI、缺少对应 ELF 或 machine 不匹配时不得使用其他架构兜底。
+不支持的 ABI、缺少对应 ELF 或 machine 不匹配时不得使用其他架构兜底。模块 ZIP 随包附带根目录 GPL-3.0-or-later `LICENSE`。
 
 ## 配置和升级
 

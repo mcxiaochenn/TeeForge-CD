@@ -10,7 +10,6 @@ import { reactive } from 'vue';
 export type Lang = 'zh' | 'en' | 'ja';
 export type LangChoice = 'auto' | Lang;
 
-const LANGS: Lang[] = ['zh', 'en', 'ja'];
 const state = reactive({
   lang: 'zh' as Lang,
   dict: {} as Record<string, string>,
@@ -26,11 +25,6 @@ export function detectLang(): Lang {
   if (nav.startsWith('zh')) return 'zh';
   if (nav.startsWith('ja')) return 'ja';
   return 'en';
-}
-
-export function savedLang(): LangChoice {
-  const saved = localStorage.getItem('tf-lang');
-  return saved === 'en' || saved === 'zh' || saved === 'ja' ? saved : 'auto';
 }
 
 async function load(lang: Lang): Promise<Record<string, string>> {
@@ -67,10 +61,6 @@ async function apply(): Promise<void> {
   document.documentElement.lang = lang === 'zh' ? 'zh-CN' : lang;
 }
 
-export function currentLang(): Lang {
-  return state.lang;
-}
-
 export function hasKey(key: string): boolean {
   return key in state.dict;
 }
@@ -79,10 +69,11 @@ export function t(key: string, params?: Record<string, string | number>): string
   let text = state.dict[key] ?? key;
   if (params) {
     for (const [name, value] of Object.entries(params)) {
-      text = text.replace(new RegExp(`\\{${name}\\}`, 'g'), String(value));
+      const replacement = String(value);
+      text = text.split(`{${name}}`).join(replacement);
     }
   }
   return text;
 }
 
-export { LANGS, state as i18nState };
+export { state as i18nState };

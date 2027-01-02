@@ -2,12 +2,14 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [master]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   test-and-package:
@@ -21,6 +23,18 @@ jobs:
         with:
           components: clippy, rustfmt
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ci-
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -52,11 +66,21 @@ jobs:
       - name: Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Rust lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Rust lint (host + 4 Android ABIs)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          for TARGET in aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android; do
+            cargo clippy -p teeforge -p teeforge-hide --target "$TARGET" --locked -- -D warnings
+          done
 
       - name: Host tests
         run: cargo test --workspace --locked
+
+      - name: WebUI typecheck
+        working-directory: webroot
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck
 
       - name: Keybox publish gates
         run: |

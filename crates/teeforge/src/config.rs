@@ -74,6 +74,7 @@ pub(crate) struct Config {
     pub(crate) target_mode: TargetMode,
     pub(crate) target_selection: PathBuf,
     pub(crate) rkp_server: String,
+    pub(crate) rkp_ta_variant: Option<String>,
     pub(crate) log_dir: PathBuf,
     pub(crate) root_method: String,
     pub(crate) root_version: String,
@@ -94,6 +95,7 @@ impl Default for Config {
             target_mode: TargetMode::Auto,
             target_selection: "/data/adb/teeforge/target-selection.json".into(),
             rkp_server: DEFAULT_RKP_SERVER.into(),
+            rkp_ta_variant: None,
             log_dir: "/data/adb/teeforge/logs".into(),
             root_method: "Unknown".into(),
             root_version: "unknown".into(),
@@ -107,6 +109,15 @@ fn parse_bool(value: &str) -> bool {
 }
 
 impl Config {
+    /// 跨进程写操作锁路径（默认 `/data/adb/teeforge/.lock`）。
+    /// Cross-process write lock path (defaults to `/data/adb/teeforge/.lock`).
+    pub(crate) fn lock_path(&self) -> PathBuf {
+        self.keybox_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| self.keybox_dir.join(".lock"), |p| p.join(".lock"))
+    }
+
     pub(crate) fn load(user_path: &Path) -> Self {
         let mut config = Self::default();
         // 生产二进制不回退读取当前工作目录的 ./sys.conf 或 ./config.conf，避免 root 进程被 CWD 劫持。
@@ -169,6 +180,14 @@ impl Config {
                 let server = value.trim();
                 if !server.is_empty() {
                     self.rkp_server = server.into();
+                }
+            }
+            "rkp_ta_variant" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                    self.rkp_ta_variant = None;
+                } else {
+                    self.rkp_ta_variant = Some(trimmed.to_owned());
                 }
             }
             "log_dir" => self.log_dir = value.into(),

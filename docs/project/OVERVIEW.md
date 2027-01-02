@@ -19,9 +19,9 @@ TeeForge-CD 是面向 Magisk/KernelSU 的 Android 模块，主要负责：
 module/post-fs-data.sh
   └─ runtime/teeforge-hide --stage early   # zygote 启动前覆盖属性
 module/service.sh
-  ├─ runtime/teeforge --update-desc
-  ├─ runtime/teeforge-hide --stage late    # boot_completed 后二次加固
-  └─ runtime/teeforge --generate
+  ├─ runtime/teeforge-hide --stage late    # boot_completed=1 后第一时间二次加固
+  ├─ runtime/teeforge --update-desc        # 写入 logs/boot.log
+  └─ runtime/teeforge --generate           # 追加 logs/boot.log
 ```
 
 二进制统一位于模块的 `runtime/`；安装时按 ABI 选择并扁平化为 `runtime/teeforge` 与 `runtime/teeforge-hide`。二进制运行时数据位于 `/data/adb/teeforge/`；Tricky Store/TEESimulator-RS 文件位于 `/data/adb/tricky_store/`，TEESimulator 文件位于 `/data/adb/teesim/`。
@@ -39,14 +39,16 @@ teeforge --keybox --source remote --remote-slot 2 --force --save-selection
                              # 强制替换远程槽位 2，成功后保存选择
 teeforge --keybox-validate FILE --json # 只读校验格式，不联网、不安装
 teeforge --rkp-status         # 检查设备端 RKP 前置条件（不联网）
-teeforge --rkp-issue          # 本机 RKP 签发并保存产物到 RKP/（不碰后端）
-teeforge --rkp-artifacts      # 查看本机 RKP 产物与元数据
+teeforge --rkp-issue [--rkp-variant NAME]
+                             # 本机 RKP 签发并保存产物到 RKP/（支持指定探测变体，默认 auto）
+teeforge --rkp-artifacts      # 查看本机 RKP 产物、元数据与证书有效期
 teeforge --rkp-delete         # 删除本机 RKP 产物目录
 teeforge --rkp-probe          # 探测 TA 响应约定（诊断用，消耗一次 challenge）
-teeforge --bootstrap --json   # 输出首屏设备、模块、配置与能力位信息
+teeforge --bootstrap --json   # 输出首屏设备、模块、配置、后端概况与能力位信息
 teeforge --json               # 以统一 JSON 信封输出（一次只搭配一个动作）
 teeforge --update-desc        # 更新模块描述
-teeforge --rootdetect         # 输出 root 方法和版本
+teeforge --rootdetect [--no-save]
+                             # 输出 root 方法和版本（--no-save 不写 sys.conf）
 teeforge --no-rootdetect      # 跳过自动 root 检测
 teeforge --volume SEC         # 监听音量键，输出 1/0/-1
 teeforge --verbose            # 启用调试日志
@@ -63,6 +65,7 @@ teeforge-hide --stage late    # 先等 sys.boot_completed，再执行
 teeforge-hide --dry-run       # 只打印计划，不写属性
 teeforge-hide --verbose       # 逐条输出
 teeforge-hide --strict        # 有属性失败时返回 1
+teeforge-hide --status        # 查看上次执行状态摘要（hide-state）
 ```
 
 单条属性失败只记 WARN 并返回 0；`resetprop` 完全不可用时返回 1。
@@ -91,6 +94,7 @@ teeforge-hide --strict        # 有属性失败时返回 1
 - `keybox_source=remote`：来源为 `remote` 或 `rkp`，互不回退；旧 `rkp_mode` 不生效。
 - `keybox_remote_slot=1`：远程池槽位 1/2/3；WebUI 安装成功后与来源一起保存，切换 RKP 不清除此值。
 - `rkp_server=https://remoteprovisioning.googleapis.com/v1`：RKP 服务地址，仅调试或自建代理时修改。
+- `rkp_ta_variant=auto`：可选 RKP TA 调用变体（`auto` 或 `--rkp-probe` 变体名，默认 `auto`）。
 - Rust 加载顺序为系统配置，再由用户配置覆盖；`--config FILE` 只覆盖用户配置来源，不回退读取当前工作目录配置。
 
 详细键值和模块边界按需读取 [`ARCHITECTURE.md`](ARCHITECTURE.md)。

@@ -1,11 +1,21 @@
-## TeeForge-CD Dev v0.8.2-e8a3c48
+## TeeForge-CD Dev v0.8.2-d3f59c5
 
 ### 构建信息 Build Info
-- Version: `v0.8.2-e8a3c48`
-- Version Code: `188`
-- Commit: `e8a3c48`
+- Version: `v0.8.2-d3f59c5`
+- Version Code: `198`
+- Commit: `d3f59c5`
 
 ### 最近提交 Recent Commits
+- d3f59c5 fix: 全项目 review P0/P1 修复，移除 WebUI 自更新链路 (#7)
+- 6f4c212 keybox: sync status 2027-01-01 [auto]
+- 726d8a7 keybox: sync status 2026-12-30 [auto]
+- d0ee8db keybox: sync status 2026-12-24 [auto]
+- f5292b1 keybox: sync status 2026-12-15 [auto]
+- 5ade9a3 keybox: sync status 2026-12-05 [auto]
+- 6f25ab2 keybox: sync status 2026-12-02 [auto]
+- 18a308b keybox: sync status 2026-12-01 [auto]
+- 350e562 keybox: sync status 2026-11-24 [auto]
+- 0fd1c4f keybox: sync status 2026-11-21 [auto]
 - e8a3c48 ci: key-status 降级为可选，修复上游删除导致的 Keybox Sync 404
 - d4a70da release: v0.8.2（Action Keybox 来源顺序）
 - b181356 fix(action): Keybox 来源改为远程公共密钥池优先
@@ -16,13 +26,3 @@
 - 26aa4ff docs: 重构 README，精简重复内容并修正事实错误
 - 0f7f5e3 keybox: sync status 2026-11-01 [auto]
 - 55459ce release: v0.8.0（弱隐 BL 独立二进制与 runtime 布局）
-- f59b99b chore(hide): 摘要行记录开机时长，两阶段日志可排到同一时间轴
-- a2e3902 fix(hide): 不再改写 ro.boot.vbmeta.size
-- 284ee97 fix(hide): 基线改用 getprop，修复 resetprop 空 dump 导致的空操作
-- ce82de7 feat(hide): 弱隐 BL 拆分为独立二进制并按 runtime 布局下发
-- 5bc48e2 Merge pull request #6 from mcxiaochenn/feat/action-menu-busy-overlay
-- b753f23 docs: 同步 Action 三选项与等待浮层说明
-- 24cd4c0 feat: Action 三选项与 WebUI 等待浮层
-- 76adff8 fix(keybox): 月初回退到最近已发布的月份
-- 4311f6b docs(release): 修正正式发布的真机验收记录与约定
-- fc04341 keybox: sync status 2026-10-30 [auto]

@@ -31,10 +31,11 @@ struct ParsedCertificate {
 }
 
 fn fail(message: impl Into<String>) -> TfError {
-    TfError::new(format!(
-        "RKP 证书链 [RKP certificate chain]: {}",
-        message.into()
-    ))
+    TfError::staged(
+        "keybox",
+        "chain_invalid",
+        format!("RKP 证书链 [RKP certificate chain]: {}", message.into()),
+    )
 }
 
 /// 完整产物：XML 之外还带上便于排查的 PEM 链与元信息。
@@ -203,7 +204,9 @@ fn p256_spki(tbs: &x509_cert::TbsCertificate) -> Option<Vec<u8>> {
     if curve.to_string() != P256_CURVE_OID {
         return None;
     }
-    let point = spki.subject_public_key.raw_bytes();
+    // 使用 as_bytes() 确保 BIT STRING 的 unused_bits == 0。
+    // Use as_bytes() so BIT STRING padding requires unused_bits == 0.
+    let point = spki.subject_public_key.as_bytes()?;
     p256::PublicKey::from_sec1_bytes(point)
         .ok()
         .map(|key| key.to_sec1_bytes().to_vec())
@@ -211,11 +214,7 @@ fn p256_spki(tbs: &x509_cert::TbsCertificate) -> Option<Vec<u8>> {
 
 fn device_id(secret: &SecretKey) -> String {
     let digest = Sha256::digest(secret.public_key().to_sec1_bytes());
-    let suffix = digest[..6]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("teeforge-{suffix}")
+    format!("teeforge-{}", crate::hex_encode(&digest[..6]))
 }
 
 fn render_xml(private_key_der: &[u8], chain: &[&ParsedCertificate], device_id: &str) -> String {
@@ -335,5 +334,96 @@ mod tests {
         {
             assert!(line.len() <= 64);
         }
+    }
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else if body.len() < 256 {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn der_name(cn: &str) -> Vec<u8> {
+        // SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String cn } } }
+        let oid = [0x06, 0x03, 0x55, 0x04, 0x03];
+        let val = der_tlv(0x0c, cn.as_bytes());
+        let mut atv = Vec::new();
+        atv.extend_from_slice(&oid);
+        atv.extend_from_slice(&val);
+        der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)))
+    }
+
+    fn synthetic_cert(subject: &str, issuer: &str, public_key: &p256::PublicKey) -> Vec<u8> {
+        // AlgorithmIdentifier: ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+        let sig_alg = der_tlv(
+            0x30,
+            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
+        );
+        // Validity: UTCTime 260101000000Z .. 360101000000Z
+        let mut validity_body = Vec::new();
+        validity_body.extend_from_slice(&der_tlv(0x17, b"260101000000Z"));
+        validity_body.extend_from_slice(&der_tlv(0x17, b"360101000000Z"));
+        let validity = der_tlv(0x30, &validity_body);
+        // SubjectPublicKeyInfo: id-ecPublicKey (1.2.840.10045.2.1) + prime256v1 (1.2.840.10045.3.1.7)
+        let spki_alg = der_tlv(
+            0x30,
+            &[
+                0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // id-ecPublicKey
+                0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, // prime256v1
+            ],
+        );
+        let mut key_bits = vec![0x00]; // unused_bits = 0
+        key_bits.extend_from_slice(public_key.to_sec1_bytes().as_ref());
+        let mut spki_body = spki_alg;
+        spki_body.extend_from_slice(&der_tlv(0x03, &key_bits));
+        let spki = der_tlv(0x30, &spki_body);
+
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der_tlv(0xa0, &[0x02, 0x01, 0x02])); // v3
+        tbs_body.extend_from_slice(&[0x02, 0x01, 0x01]); // serial = 1
+        tbs_body.extend_from_slice(&sig_alg);
+        tbs_body.extend_from_slice(&der_name(issuer));
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&der_name(subject));
+        tbs_body.extend_from_slice(&spki);
+        let tbs = der_tlv(0x30, &tbs_body);
+
+        let mut cert_body = tbs;
+        cert_body.extend_from_slice(&sig_alg);
+        cert_body.extend_from_slice(&der_tlv(0x03, &[0x00, 0x30, 0x00])); // dummy signature BIT STRING
+        der_tlv(0x30, &cert_body)
+    }
+
+    #[test]
+    fn build_full_orders_chain_and_validates_leaf_key() {
+        let leaf_key = secret(11);
+        let root_key = secret(22);
+        let other_key = secret(33);
+        let root = synthetic_cert("RootCA", "RootCA", &root_key.public_key());
+        let leaf = synthetic_cert("LeafCert", "RootCA", &leaf_key.public_key());
+
+        // 传入 root 在前、leaf 在后的顺序，验证 build_full 重排为 leaf→root 并通过 keybox_format::validate。
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&root);
+        combined.extend_from_slice(&leaf);
+
+        let built = build_full(&leaf_key, &combined).expect("valid 2-cert chain");
+        assert_eq!(built.certificates, 2);
+        assert!(built.device_id.starts_with("teeforge-"));
+        crate::keybox_format::validate(built.xml.as_bytes()).expect("generated XML must be valid");
+
+        // 私钥与叶子公钥不匹配时必须返回 keybox 阶段错误。
+        let Err(err) = build_full(&other_key, &combined) else {
+            panic!("key mismatch must fail");
+        };
+        assert_eq!(err.stage(), Some("keybox"));
     }
 }

@@ -4,7 +4,7 @@
 //! Multiple sources are inspected; conflicting evidence blocks issuance instead of guessing.
 //! 移植自 Duck-ToolBox（MIT），见 `rkp/mod.rs` 顶部的来源说明。
 
-use crate::process;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 
@@ -70,22 +70,21 @@ enum Kind {
     Family,
 }
 
-pub(crate) fn detect() -> Detection {
+pub(crate) fn detect_with_props(props: &BTreeMap<String, String>) -> Detection {
     let properties = PROPERTIES
         .iter()
-        .filter_map(|name| read_property(name).map(|value| ((*name).to_owned(), value)))
+        .filter_map(|name| {
+            props
+                .get(*name)
+                .and_then(|value| non_empty(value.trim()))
+                .map(|value| ((*name).to_owned(), value))
+        })
         .collect::<Vec<_>>();
     let sysfs = SYSFS
         .iter()
         .filter_map(|path| read_sysfs(path).map(|value| ((*path).to_owned(), value)))
         .collect::<Vec<_>>();
     classify(&properties, &sysfs)
-}
-
-fn read_property(name: &str) -> Option<String> {
-    let output = process::output("getprop", [name]).ok()?;
-    let value = process::stdout_text(output, name).ok()?;
-    non_empty(value.trim())
 }
 
 fn read_sysfs(path: &str) -> Option<String> {

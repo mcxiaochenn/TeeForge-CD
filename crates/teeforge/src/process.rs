@@ -1,6 +1,7 @@
 use crate::error::{Result, TfError};
 use std::ffi::OsStr;
 use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,24 @@ use std::time::{Duration, Instant};
 const MAX_STDERR_CHARS: usize = 512;
 const MAX_CAPTURED_STDERR_BYTES: usize = 16 * 1024;
 const WAIT_INTERVAL: Duration = Duration::from_millis(10);
+
+/// 探测各 Root 管理器内置的 busybox 路径，供下载器与 RKP 客户端共用。
+/// Discover bundled busybox binaries from installed root managers for shared HTTP fallback.
+pub(crate) fn manager_busybox_paths() -> Vec<(PathBuf, &'static str)> {
+    [
+        ("/data/adb/ksu/bin/busybox", "KernelSU busybox"),
+        ("/data/adb/ap/bin/busybox", "APatch busybox"),
+        ("/data/adb/magisk/busybox", "Magisk busybox"),
+    ]
+    .into_iter()
+    .filter_map(|(path, label)| {
+        let candidate = Path::new(path);
+        candidate
+            .is_file()
+            .then(|| (candidate.to_path_buf(), label))
+    })
+    .collect()
+}
 
 pub(crate) fn output<I, S>(program: &str, args: I) -> Result<Output>
 where
@@ -169,19 +188,6 @@ pub(crate) fn run_bounded(
     })
 }
 
-pub(crate) fn status<I, S>(program: &str, args: I) -> Result<i32>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let status = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .status()
-        .map_err(|e| TfError::from(e).context(program))?;
-    Ok(status.code().unwrap_or(128))
-}
-
 pub(crate) fn stdout_text(output: Output, context: &str) -> Result<String> {
     if !output.status.success() {
         // 外部命令输出不可信；只保留单行且有长度上限的错误摘要。
@@ -198,13 +204,17 @@ pub(crate) fn stdout_text(output: Output, context: &str) -> Result<String> {
         .map_err(|_| TfError::new(format!("{context} 输出不是 UTF-8 [output is not UTF-8]")))
 }
 
-fn stderr_summary(stderr: &[u8]) -> String {
+pub(crate) fn stderr_summary(stderr: &[u8]) -> String {
+    stderr_summary_bounded(stderr, MAX_STDERR_CHARS)
+}
+
+pub(crate) fn stderr_summary_bounded(stderr: &[u8], max_chars: usize) -> String {
     let normalized = String::from_utf8_lossy(stderr)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
     let mut chars = normalized.chars();
-    let summary = chars.by_ref().take(MAX_STDERR_CHARS).collect::<String>();
+    let summary = chars.by_ref().take(max_chars).collect::<String>();
     if chars.next().is_some() {
         format!("{summary}...")
     } else {

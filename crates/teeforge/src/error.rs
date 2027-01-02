@@ -116,7 +116,7 @@ impl From<std::io::Error> for TfError {
 pub type Result<T> = std::result::Result<T, TfError>;
 
 /// 已知错误阶段。只用于把回执里的字符串映射回 `&'static str`。
-const STAGES: [&str; 9] = [
+const STAGES: [&str; 8] = [
     "prerequisite",
     "transport",
     "frame",
@@ -124,7 +124,6 @@ const STAGES: [&str; 9] = [
     "server",
     "keybox",
     "target",
-    "update",
     "cli",
 ];
 

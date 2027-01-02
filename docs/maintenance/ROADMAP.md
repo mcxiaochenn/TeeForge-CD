@@ -23,7 +23,7 @@ v0.8.2 正式版已发布；对应 Dev 版本已由用户完成真机测试。Ru
 - 真机问题修复（2026-10-18）：RKP 帧解析改为「原始缓冲区 + 业务判定布局」并删除重复解帧，worker 错误结构化跨进程；WebUI 消除负外边距导致的横向溢出与 `100vh` 导致的纵向溢出；版本号统一去掉 `v` 前缀。
 - 二进制拆分：RKP 独立为 `--rkp-issue/-status/-artifacts/-delete`，产物写入 `/data/adb/teeforge/RKP/`；`--keybox` 恢复为纯远程，新增 `--source`。
 - 目标作用域手动模式：`target_mode` + `target-selection.json`，新增 `--target-list/-apply/-target-mode`。
-- 更新：`--self-update check/install`，自建 CDN 清单 + sha256/大小/ZIP 头校验，按 root 管理器选择安装器。
+- 更新：早期曾内置 `--self-update check/install` 与 WebUI 更新页；后续移除，统一交由 KernelSU / Magisk / APatch 管理器通过 `updateJson` 完成更新。
 - Action 重做：音量键两级菜单（音量下切换、音量上确认、15 秒取消），全程落盘 `logs/action-*.log`；包列表超时 12s + `pm` 兜底 + 3s 心跳。
 - 主机验证：99 项测试、Clippy/格式通过、Vite 构建通过。
 
@@ -89,6 +89,5 @@ v0.8.2 正式版已发布；对应 Dev 版本已由用户完成真机测试。Ru
 1. 完成文档入口重组并验证按需阅读路径。
 2. 根据正式版使用反馈安排后续维护。
 3. 单独评估旧 C 对照实现的清理。
-4. 在 CDN 更新清单中补 `sha256` 与 `size`，否则 WebUI 只能保存安装包、无法自动安装。
 
 最近更新：2026-11-18

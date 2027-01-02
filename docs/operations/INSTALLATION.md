@@ -17,7 +17,7 @@
 
 ## 配置和升级
 
-- `config.conf` 是用户配置，升级时保留。
+- `config.conf` 是用户配置，升级选择“保留配置”时连同 `target-selection.json` 与 `RKP/` 产物一起保留，仅清理日志、缓存与运行时状态。
 - `sys.conf` 是系统生成配置，不应手动编辑；包含 `omk_enabled` 和 `omk_injector_config`，用户配置仍可覆盖。
 - 后来安装或启用 OMK，需要重装 TeeForge 刷新安装检测。活动配置缺失只跳过 OMK，不创建其配置。
 - 旧 `prop_tool`、`blhide_compact` 键保留但不再生效。

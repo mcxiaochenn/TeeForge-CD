@@ -33,7 +33,11 @@ pub(crate) fn init(config: &Config, verbose: bool) {
         }
     }
     let state = State {
-        level: if verbose { Level::Debug } else { Level::Info },
+        level: if verbose || config.debug {
+            Level::Debug
+        } else {
+            Level::Info
+        },
         debug_file,
     };
     let _ = STATE.set(Mutex::new(state));

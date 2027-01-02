@@ -14,8 +14,9 @@ pub(crate) fn ok(data: Value) {
     println!("{}", json!({ "ok": true, "data": data }));
 }
 
-/// 打印失败信封，并返回应使用的退出码。
-pub(crate) fn fail(error: &TfError) -> i32 {
+/// 将结构化错误转为 JSON 对象，供 `--json` 信封与 worker 回执共用。
+/// Serialize a `TfError` into a JSON object shared by `--json` envelopes and worker replies.
+pub(crate) fn error_value(error: &TfError) -> Value {
     let mut payload = json!({
         "message": error.message(),
     });
@@ -31,7 +32,12 @@ pub(crate) fn fail(error: &TfError) -> i32 {
     if let Some(value) = error.raw() {
         payload["raw"] = value.clone();
     }
-    println!("{}", json!({ "ok": false, "error": payload }));
+    payload
+}
+
+/// 打印失败信封，并返回应使用的退出码。
+pub(crate) fn fail(error: &TfError) -> i32 {
+    println!("{}", json!({ "ok": false, "error": error_value(error) }));
     1
 }
 
@@ -43,5 +49,29 @@ pub(crate) fn finish(result: crate::error::Result<Value>) -> i32 {
             0
         }
         Err(error) => fail(&error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_value_preserves_all_structured_fields() {
+        let error = TfError::staged("ta", "-18", "rejected")
+            .with_hint("rkp.ta.status")
+            .with_raw(json!({ "keymint": -18 }));
+        let value = error_value(&error);
+        assert_eq!(value["stage"], json!("ta"));
+        assert_eq!(value["code"], json!("-18"));
+        assert_eq!(value["message"], json!("rejected"));
+        assert_eq!(value["hint"], json!("rkp.ta.status"));
+        assert_eq!(value["raw"]["keymint"], json!(-18));
+    }
+
+    #[test]
+    fn error_value_omits_absent_optional_fields() {
+        let value = error_value(&TfError::new("plain"));
+        assert_eq!(value, json!({ "message": "plain" }));
     }
 }

@@ -197,6 +197,7 @@ fn build_artifact(
         .args([
             "build",
             "--release",
+            "--locked",
             "-p",
             artifact.package,
             "--target",
@@ -297,22 +298,27 @@ fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn is_shell_script(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("sh"))
+        || path.file_name() == Some(OsStr::new("update-binary"))
+}
+
 fn collect_shell_files(current: &Path, output: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
             collect_shell_files(&path, output)?;
-        } else if path.extension() == Some(OsStr::new("sh")) {
+        } else if is_shell_script(&path) {
             output.push(path);
         }
     }
     Ok(())
 }
 
-fn verify_shell_files_lf(files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+fn verify_shell_files_lf(files: &[PathBuf]) -> Result<()> {
     for path in files {
-        if fs::read(&path)?.contains(&b'\r') {
+        if fs::read(path)?.contains(&b'\r') {
             return Err(format!(
                 "Shell 文件不是纯 LF [Shell file is not LF-only]: {}",
                 path.display()
@@ -323,15 +329,47 @@ fn verify_shell_files_lf(files: impl IntoIterator<Item = PathBuf>) -> Result<()>
     Ok(())
 }
 
+fn shell_binary(bash: bool) -> &'static str {
+    if cfg!(windows) {
+        "C:/Program Files/Git/bin/bash.exe"
+    } else if bash {
+        "bash"
+    } else {
+        "sh"
+    }
+}
+
+fn verify_shell_files_syntax(files: &[PathBuf]) -> Result<()> {
+    for path in files {
+        let text = fs::read_to_string(path)?;
+        let first_line = text.lines().next().unwrap_or_default();
+        let use_bash = first_line.contains("bash");
+        let shell = shell_binary(use_bash);
+        let output = Command::new(shell).args(["-n"]).arg(path).output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Shell 语法检查失败 [Shell syntax check failed] ({shell} -n {}): {}",
+                path.display(),
+                stderr.trim()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn verify_source_shell_files(workspace: &Path) -> Result<()> {
-    // 模块脚本在打包时按字节复制；源码门禁可阻止 Windows 换行进入 Android sh。
-    // Module scripts are copied byte-for-byte, so reject Windows line endings at the source.
+    // 模块脚本在打包时按字节复制；源码门禁同时检查纯 LF 与 sh -n 语法。
+    // Module scripts are copied byte-for-byte, so check LF-only and syntax at the source.
     let mut files = ["build.sh", "clean.sh", "package.sh"]
         .into_iter()
         .map(|name| workspace.join(name))
         .collect::<Vec<_>>();
     collect_shell_files(&workspace.join("module"), &mut files)?;
-    verify_shell_files_lf(files)
+    files.sort();
+    verify_shell_files_lf(&files)?;
+    verify_shell_files_syntax(&files)
 }
 
 fn build_webui(workspace: &Path) -> Result<()> {
@@ -357,7 +395,6 @@ fn build_webui(workspace: &Path) -> Result<()> {
         Command::new(npm)
             .current_dir(&webroot)
             .env("NPM_CONFIG_CACHE", &npm_cache)
-            .env("ASTRO_TELEMETRY_DISABLED", "1")
             .args(["run", "build"]),
         "构建 WebUI [Build WebUI]",
     )
@@ -498,7 +535,10 @@ fn create_zip(stage: &Path, destination: &Path) -> Result<()> {
 }
 
 fn verify_archive_shell_files_lf(archive: &Path, entries: &[String]) -> Result<()> {
-    for entry in entries.iter().filter(|entry| entry.ends_with(".sh")) {
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.ends_with(".sh") || entry.ends_with("/update-binary"))
+    {
         let output = if cfg!(windows) {
             Command::new("tar")
                 .args([OsStr::new("-xOf"), archive.as_os_str(), OsStr::new(entry)])
@@ -536,7 +576,7 @@ fn package() -> Result<()> {
     copy_tree(&workspace.join("module"), &stage)?;
     let mut staged_shell_files = Vec::new();
     collect_shell_files(&stage, &mut staged_shell_files)?;
-    verify_shell_files_lf(staged_shell_files)?;
+    verify_shell_files_lf(&staged_shell_files)?;
     let stale = stage.join("teeforge");
     if stale.exists() {
         fs::remove_file(stale)?;
@@ -749,8 +789,126 @@ mod tests {
         let invalid = directory.join("invalid.sh");
         fs::write(&valid, b"#!/system/bin/sh\necho ok\n")?;
         fs::write(&invalid, b"#!/system/bin/sh\r\necho bad\r\n")?;
-        assert!(verify_shell_files_lf([valid]).is_ok());
-        assert!(verify_shell_files_lf([invalid]).is_err());
+        assert!(verify_shell_files_lf(&[valid]).is_ok());
+        assert!(verify_shell_files_lf(&[invalid]).is_err());
+        let _ = fs::remove_dir_all(directory);
+        Ok(())
+    }
+
+    #[test]
+    fn shell_syntax_check_accepts_workspace_and_rejects_broken_script() -> Result<()> {
+        verify_source_shell_files(&root())?;
+        let directory =
+            env::temp_dir().join(format!("teeforge-xtask-syntax-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory)?;
+        let broken = directory.join("broken.sh");
+        fs::write(
+            &broken,
+            b"#!/sbin/sh\nif [  -lt 20400 ]; then\n  echo bad\n",
+        )?;
+        assert!(verify_shell_files_syntax(&[broken]).is_err());
+        let _ = fs::remove_dir_all(directory);
+        Ok(())
+    }
+
+    #[test]
+    fn installer_upgrade_keep_config_preserves_selection_and_rkp() -> Result<()> {
+        let directory =
+            env::temp_dir().join(format!("teeforge-upgrade-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(directory.join("mod/runtime"))?;
+
+        let source = fs::read_to_string(root().join("module/customize.sh"))?;
+        let start = source
+            .find("# 检查已有安装")
+            .ok_or("missing existing installation check")?;
+        let end = source
+            .find("# 创建目录")
+            .ok_or("missing create directories boundary")?;
+        let snippet = &source[start..end];
+        let shell = shell_binary(false);
+        let sandbox = directory.to_string_lossy().replace('\\', "/");
+
+        let seed = |teeforge_dir: &Path| -> Result<()> {
+            let _ = fs::remove_dir_all(teeforge_dir);
+            fs::create_dir_all(teeforge_dir.join("RKP"))?;
+            fs::create_dir_all(teeforge_dir.join("logs"))?;
+            fs::create_dir_all(teeforge_dir.join("keybox/tmp"))?;
+            fs::create_dir_all(teeforge_dir.join("update"))?;
+            fs::write(teeforge_dir.join("config.conf"), "target_mode=manual\n")?;
+            fs::write(
+                teeforge_dir.join("target-selection.json"),
+                r#"{"version":1,"packages":["com.example.keep"]}"#,
+            )?;
+            fs::write(teeforge_dir.join("RKP/keybox.xml"), "<AndroidAttestation/>")?;
+            fs::write(
+                teeforge_dir.join("RKP/cert-chain.pem"),
+                "-----BEGIN CERTIFICATE-----\n",
+            )?;
+            fs::write(teeforge_dir.join("RKP/meta.json"), r#"{"version":1}"#)?;
+            fs::write(teeforge_dir.join("logs/teeforge_1.log"), "old log")?;
+            fs::write(teeforge_dir.join("keybox/keybox.xml"), "cached")?;
+            fs::write(teeforge_dir.join("keybox/tmp/stale"), "stale")?;
+            fs::write(teeforge_dir.join("update/old.zip"), "zip")?;
+            fs::write(teeforge_dir.join("sys.conf"), "old=1\n")?;
+            fs::write(teeforge_dir.join("hide-state"), "old state\n")?;
+            Ok(())
+        };
+
+        let run_with_volume = |teeforge_dir: &Path, volume_output: &str| -> Result<()> {
+            let fake_tf = directory.join("mod/runtime/teeforge");
+            fs::write(&fake_tf, format!("#!/bin/sh\necho '{volume_output}'\n"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&fake_tf, fs::Permissions::from_mode(0o755))?;
+            }
+            let tf_dir_str = teeforge_dir.to_string_lossy().replace('\\', "/");
+            let script = format!(
+                "set -eu\nui_print() {{ :; }}\nMODPATH='{sandbox}/mod'\nTEEFORGE_DIR='{tf_dir_str}'\nCONFIG_FILE=\"$TEEFORGE_DIR/config.conf\"\n{snippet}\n"
+            );
+            let output = Command::new(shell).args(["-c", &script]).output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+
+        // 音量+ (1) 与 超时默认 (-1) 都应保留 config.conf、target-selection.json 和 RKP/，并清理缓存/日志。
+        for vote in ["1", "-1"] {
+            let data_dir = directory.join(format!("keep-{vote}"));
+            seed(&data_dir)?;
+            run_with_volume(&data_dir, vote)?;
+            assert_eq!(
+                fs::read_to_string(data_dir.join("config.conf"))?,
+                "target_mode=manual\n"
+            );
+            assert_eq!(
+                fs::read_to_string(data_dir.join("target-selection.json"))?,
+                r#"{"version":1,"packages":["com.example.keep"]}"#
+            );
+            assert_eq!(
+                fs::read_to_string(data_dir.join("RKP/keybox.xml"))?,
+                "<AndroidAttestation/>"
+            );
+            assert!(data_dir.join("RKP/cert-chain.pem").is_file());
+            assert!(data_dir.join("RKP/meta.json").is_file());
+            assert!(!data_dir.join("logs").exists());
+            assert!(!data_dir.join("keybox").exists());
+            assert!(!data_dir.join("update").exists());
+            assert!(!data_dir.join("sys.conf").exists());
+            assert!(!data_dir.join("hide-state").exists());
+        }
+
+        // 音量- (0) 清除全部数据。
+        let clean_dir = directory.join("clean-all");
+        seed(&clean_dir)?;
+        run_with_volume(&clean_dir, "0")?;
+        assert!(!clean_dir.exists());
+
         let _ = fs::remove_dir_all(directory);
         Ok(())
     }

@@ -14,7 +14,7 @@ window.ksu = {exec(command, options, callback) {
  window.mock.commands.push(command);
  const saved = JSON.parse(localStorage.getItem('test-config') || '{"keybox_source":"remote","keybox_remote_slot":1}');
  let data;
- if (command.includes('--bootstrap')) data={device:{brand:'Test',model:'Synthetic',name:'Test',android:'16',sdk:'36',security_patch:'',abi:'arm64-v8a',soc_model:'',soc_manufacturer:'',verified_boot:''},system:{kernel:'test',selinux:'Enforcing'},module:{version:'test',version_code:1},root:{method:'KernelSU',version:'test'},config:{...saved,target_mode:'auto',update_channel:'dev'},capabilities:{rkp_artifacts:true,rkp_supported:false,rkp_platform:true},paths:{rkp_dir:'/test/rkp',keybox_dir:'/test/keybox'}};
+ if (command.includes('--bootstrap')) data={device:{brand:'Test',model:'Synthetic',name:'Test',android:'16',sdk:'36',security_patch:'',abi:'arm64-v8a',soc_model:'',soc_manufacturer:'',verified_boot:''},system:{kernel:'test',selinux:'Enforcing'},module:{version:'test',version_code:1},root:{method:'KernelSU',version:'test'},config:{...saved,target_mode:'auto'},capabilities:{rkp_artifacts:true,rkp_supported:false,rkp_platform:true},paths:{rkp_dir:'/test/rkp',keybox_dir:'/test/keybox'}};
  else if (command.includes('--rkp-artifacts')) data={exists:true};
  else if (command.includes('--keybox')) {
   window.mock.pending=()=>{

@@ -35,10 +35,11 @@ pub(crate) struct CsrInfo {
 }
 
 fn fail(message: impl Into<String>) -> TfError {
-    TfError::new(format!(
-        "RKP CSR 无效 [invalid RKP CSR]: {}",
-        message.into()
-    ))
+    TfError::staged(
+        "frame",
+        "csr_invalid",
+        format!("RKP CSR 无效 [invalid RKP CSR]: {}", message.into()),
+    )
 }
 
 fn cb(value: i128) -> Value {
@@ -493,7 +494,7 @@ fn frame_error(buf: &[u8]) -> TfError {
     .with_raw(serde_json::json!({
         "buffer": BUFFER_SIZE,
         "buffer_len": buf.len(),
-        "written": written_len(buf),
+        "written": crate::rkp::ta::written_len(buf),
         "status_le": read_status(buf),
         "head_hex": head_hex(buf),
     }))
@@ -518,18 +519,7 @@ fn bounded(buf: &[u8], start: usize, length: usize) -> Option<&[u8]> {
 
 /// 前 64 字节的 hex；用于把真实字节带回诊断界面。
 pub(crate) fn head_hex(buf: &[u8]) -> String {
-    buf.iter()
-        .take(64)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// 最后一个非零字节之后的长度；只作为"厂商写了多少"的粗略证据。
-fn written_len(buf: &[u8]) -> usize {
-    buf.iter()
-        .rposition(|byte| *byte != 0)
-        .map(|index| index + 1)
-        .unwrap_or(0)
+    crate::hex_encode(&buf[..buf.len().min(64)])
 }
 
 /// 缓冲区开头一个完整 CBOR item 的字节长度，不做语义解析。
@@ -607,32 +597,10 @@ fn cbor_item_len(buf: &[u8]) -> Option<usize> {
     (pos > 0).then_some(pos)
 }
 
-/// 固件可能返回裸 AuthenticatedRequest，也可能包在字段 61 中。
-pub(crate) fn unwrap_csr(payload: &[u8]) -> Result<Vec<u8>> {
-    let value = decode(payload)?;
-    if matches!(value, Value::Array(_)) {
-        return Ok(payload.to_vec());
-    }
-    let entries = as_map(&value, "KeyMint CSR 响应 [KeyMint CSR response]")?;
-    if entries.len() != 1 {
-        return Err(fail(
-            "CSR 响应必须只含一个字段 [exactly one field required]",
-        ));
-    }
-    let csr = as_bytes(
-        map_get(entries, 61).ok_or_else(|| fail("CSR 响应缺少字段 61 [missing field 61]"))?,
-        "AuthenticatedRequest",
-    )?;
-    if csr.is_empty() {
-        return Err(fail("TA 返回空 CSR [empty CSR]"));
-    }
-    Ok(csr.to_vec())
-}
-
-/// 校验 CSR 结构，并绑定本次 challenge 与本次生成的公钥。
-pub(crate) fn validate_csr(csr: &[u8], challenge: &[u8], key: &Value) -> Result<CsrInfo> {
-    let value = decode(csr)?;
-    let request = as_array(&value, "AuthenticatedRequest")?;
+/// 校验 AuthenticatedRequest 顶层 4 项结构；避免 `decode_frame` 宽松轮将单个 `0x80` 等空数组误判为合法帧。
+/// Check top-level 4-item AuthenticatedRequest structure so lenient frame probing never accepts a bare `0x80` array.
+fn check_authenticated_request_shape(value: &Value) -> Result<(&[Value], &[Value])> {
+    let request = as_array(value, "AuthenticatedRequest")?;
     if request.len() != 4 {
         return Err(fail(
             "AuthenticatedRequest 必须包含 4 项 [expected 4 entries]",
@@ -657,6 +625,39 @@ pub(crate) fn validate_csr(csr: &[u8], challenge: &[u8], key: &Value) -> Result<
     if as_bytes(&signed[3], "signature")?.is_empty() {
         return Err(fail("SignedData 缺少签名 [missing signature]"));
     }
+    Ok((dice, signed))
+}
+
+/// 固件可能返回裸 AuthenticatedRequest，也可能包在字段 61 中。
+/// 要求解出合法的 4 项 `AuthenticatedRequest` 结构，避免宽松帧探测误匹配任意 CBOR 数组。
+pub(crate) fn unwrap_csr(payload: &[u8]) -> Result<Vec<u8>> {
+    let value = decode(payload)?;
+    if matches!(value, Value::Array(_)) {
+        check_authenticated_request_shape(&value)?;
+        return Ok(payload.to_vec());
+    }
+    let entries = as_map(&value, "KeyMint CSR 响应 [KeyMint CSR response]")?;
+    if entries.len() != 1 {
+        return Err(fail(
+            "CSR 响应必须只含一个字段 [exactly one field required]",
+        ));
+    }
+    let csr = as_bytes(
+        map_get(entries, 61).ok_or_else(|| fail("CSR 响应缺少字段 61 [missing field 61]"))?,
+        "AuthenticatedRequest",
+    )?;
+    if csr.is_empty() {
+        return Err(fail("TA 返回空 CSR [empty CSR]"));
+    }
+    let inner = decode(csr)?;
+    check_authenticated_request_shape(&inner)?;
+    Ok(csr.to_vec())
+}
+
+/// 校验 CSR 结构，并绑定本次 challenge 与本次生成的公钥。
+pub(crate) fn validate_csr(csr: &[u8], challenge: &[u8], key: &Value) -> Result<CsrInfo> {
+    let value = decode(csr)?;
+    let (dice, signed) = check_authenticated_request_shape(&value)?;
 
     let payload = decode(as_bytes(&signed[2], "SignedData payload")?)?;
     let payload = as_array(&payload, "signed payload")?;
@@ -884,15 +885,30 @@ mod tests {
 
     #[test]
     fn wrapped_csr_field_61_is_unwrapped() {
-        let inner = encode(&Value::Array(vec![cb(1)])).unwrap();
+        let key = cose_key(&secret(5).public_key()).unwrap();
+        let inner = build_test_csr(b"nonce", &key, &key);
         let wrapper = encode(&Value::Map(vec![(cb(61), Value::Bytes(inner.clone()))])).unwrap();
         assert_eq!(unwrap_csr(&wrapper).unwrap(), inner);
+    }
+
+    #[test]
+    fn status_only_does_not_false_match_empty_cbor_array() {
+        // 偏移 4 处恰好是 0x80（CBOR 空数组 []，如长度低字节为 0x80）；
+        // 宽松轮不得误判为 StatusOnly，必须保留 frame/unparsed 诊断与 head_hex。
+        let mut buffer = vec![0u8; BUFFER_SIZE];
+        buffer[4] = 0x80;
+        buffer[8] = 0xfe;
+        let error = decode_frame(&buffer, unwrap_csr).expect_err("must not accept empty array");
+        assert_eq!(error.stage(), Some("frame"));
+        assert_eq!(error.code(), Some("unparsed"));
+        assert!(error.raw().and_then(|raw| raw.get("head_hex")).is_some());
     }
 
     #[test]
     fn deep_nesting_is_rejected_before_decoding() {
         let mut bytes = vec![0x81; 20];
         bytes.push(0x00);
-        assert!(decode(&bytes).is_err());
+        let error = decode(&bytes).expect_err("deep nesting rejected");
+        assert_eq!(error.stage(), Some("frame"));
     }
 }

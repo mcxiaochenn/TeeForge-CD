@@ -11,7 +11,7 @@ TeeForge-CD 是面向 Magisk/KernelSU 的 Android 模块，主要负责：
 - 从自建 CDN 选择三个远程槽位之一，校验格式后事务同步 Keybox；支持强制重写相同内容。
 - 通过 KernelSU WebUI 提供手动操作入口。
 
-当前原生核心是 Rust，目标是 Android API 24+ 的四种 ABI；TypeScript/Astro 负责 WebUI，Shell 负责模块生命周期。
+当前原生核心是 Rust，目标是 Android API 24+ 的四种 ABI；Vite + Vue 3 + TypeScript 负责 WebUI，Shell 负责模块生命周期。模块升级由 Root 管理器内置更新（`updateJson`）处理。
 
 ## 开机流程
 
@@ -31,11 +31,20 @@ module/service.sh
 ```text
 teeforge                      # banner、版本、root 信息和帮助
 teeforge --generate           # 更新已存在的目标配置
+teeforge --target-list        # 列出已安装用户应用与当前选中状态
+teeforge --target-apply FILE  # 应用手动选择集合（支持 - 从 stdin 读取）
+teeforge --target-mode MODE   # 切换 auto/manual 目标模式并立即应用
 teeforge --keybox             # 按已保存来源和槽位获取并同步 Keybox
 teeforge --keybox --source remote --remote-slot 2 --force --save-selection
                              # 强制替换远程槽位 2，成功后保存选择
 teeforge --keybox-validate FILE --json # 只读校验格式，不联网、不安装
 teeforge --rkp-status         # 检查设备端 RKP 前置条件（不联网）
+teeforge --rkp-issue          # 本机 RKP 签发并保存产物到 RKP/（不碰后端）
+teeforge --rkp-artifacts      # 查看本机 RKP 产物与元数据
+teeforge --rkp-delete         # 删除本机 RKP 产物目录
+teeforge --rkp-probe          # 探测 TA 响应约定（诊断用，消耗一次 challenge）
+teeforge --bootstrap --json   # 输出首屏设备、模块、配置与能力位信息
+teeforge --json               # 以统一 JSON 信封输出（一次只搭配一个动作）
 teeforge --update-desc        # 更新模块描述
 teeforge --rootdetect         # 输出 root 方法和版本
 teeforge --no-rootdetect      # 跳过自动 root 检测
@@ -66,22 +75,22 @@ teeforge-hide --strict        # 有属性失败时返回 1
 | `crates/teeforge-hide/` | 独立弱隐二进制：只做 resetprop 属性覆盖，开机早期可执行 |
 | `xtask/` | 四 ABI 构建、ELF 校验、WebUI 构建和模块打包 |
 | `module/` | Magisk/KernelSU 模块脚本与安装资源 |
-| `webroot/` | Astro + TypeScript KernelSU WebUI |
+| `webroot/` | Vite + Vue 3 + TypeScript KernelSU WebUI |
 | `native/` | 历史 C 对照实现，已退出构建链，仅作参考 |
 | `docs/` | 当前项目文档、决策、维护和历史记录 |
 
 ## 配置文件
 
 - `/data/adb/teeforge/sys.conf`：安装时生成的系统配置，不应手动编辑。
-- `/data/adb/teeforge/config.conf`：用户配置，跨更新保留。
+- `/data/adb/teeforge/config.conf`：用户配置，跨更新默认保留（连同 `target-selection.json` 与 `RKP/`）。
 - `target_txt=/data/adb/tricky_store/target.txt`：Tricky Store/TEESimulator-RS 目标文件。
 - `omk_enabled=0`：默认关闭；安装器检测 OMK 后写入系统配置，用户配置可覆盖。
 - `omk_injector_config=/data/misc/keystore/omk/injector.toml`：OMK 活动作用域配置，不用于 Keybox。
 - `teesim_config=/data/adb/teesim/config.json`：TEESimulator 配置；其 Keybox 路径由父目录派生。
+- `target_mode=auto`：目标作用域模式，`auto` 为全量用户应用，`manual` 读取 `target-selection.json`。
 - `keybox_source=remote`：来源为 `remote` 或 `rkp`，互不回退；旧 `rkp_mode` 不生效。
 - `keybox_remote_slot=1`：远程池槽位 1/2/3；WebUI 安装成功后与来源一起保存，切换 RKP 不清除此值。
 - `rkp_server=https://remoteprovisioning.googleapis.com/v1`：RKP 服务地址，仅调试或自建代理时修改。
-- `rkp_refresh_days=30`：设备签发 Keybox 的复用窗口，`0` 表示每次重签。
-- Rust 加载顺序为系统配置，再由用户配置覆盖；`--config FILE` 只覆盖用户配置来源。
+- Rust 加载顺序为系统配置，再由用户配置覆盖；`--config FILE` 只覆盖用户配置来源，不回退读取当前工作目录配置。
 
 详细键值和模块边界按需读取 [`ARCHITECTURE.md`](ARCHITECTURE.md)。

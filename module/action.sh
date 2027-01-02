@@ -216,7 +216,7 @@ esac
 
 if [ "$RESULT" -eq 0 ]; then
     # 描述更新失败不影响主流程结果，但仍写进日志。
-    "$TF" --config "$CONFIG" --update-desc >/dev/null 2>&1
+    "$TF" --config "$CONFIG" --update-desc >/dev/null 2>>"$LOG_FILE"
 fi
 
 say ""

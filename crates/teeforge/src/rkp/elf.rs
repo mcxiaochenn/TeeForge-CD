@@ -47,10 +47,10 @@ fn parse(data: &[u8], needle: &str) -> Result<Vec<String>> {
             .checked_add(index.checked_mul(section_size).ok_or_else(overflow)?)
             .ok_or_else(overflow)?;
         sections.push((
-            u32_at(data, base + 4)?,
-            usize_of(u64_at(data, base + 24)?)?,
-            usize_of(u64_at(data, base + 32)?)?,
-            u32_at(data, base + 40)? as usize,
+            u32_at(data, base.checked_add(4).ok_or_else(overflow)?)?,
+            usize_of(u64_at(data, base.checked_add(24).ok_or_else(overflow)?)?)?,
+            usize_of(u64_at(data, base.checked_add(32).ok_or_else(overflow)?)?)?,
+            u32_at(data, base.checked_add(40).ok_or_else(overflow)?)? as usize,
         ));
     }
 
@@ -68,7 +68,10 @@ fn parse(data: &[u8], needle: &str) -> Result<Vec<String>> {
             continue;
         };
         for symbol in 0..(size / SYMBOL_SIZE) {
-            let Some(entry) = offset.checked_add(symbol * SYMBOL_SIZE) else {
+            let Some(entry) = symbol
+                .checked_mul(SYMBOL_SIZE)
+                .and_then(|delta| offset.checked_add(delta))
+            else {
                 break;
             };
             let Some(name_offset) = u32_at(data, entry)
@@ -77,7 +80,7 @@ fn parse(data: &[u8], needle: &str) -> Result<Vec<String>> {
             else {
                 continue;
             };
-            let Some(info) = data.get(entry + 4) else {
+            let Some(info) = entry.checked_add(4).and_then(|pos| data.get(pos)) else {
                 continue;
             };
             if info & 0x0f != STT_FUNC {
@@ -168,5 +171,68 @@ mod tests {
     fn name_reader_stops_at_nul() {
         assert_eq!(read_name(b"send_cmd\0x", 0).as_deref(), Some("send_cmd"));
         assert!(read_name(b"send", 9).is_none());
+    }
+
+    #[test]
+    fn parses_synthetic_elf64_dynsym_functions() {
+        // 构造极简 ELF64：ELF header(64B) + dynstr + dynsym(3 项) + 3 个节头（NULL/dynstr/dynsym）。
+        let dynstr = b"\0_ZN14keymasterutils14KeymasterUtils8send_cmdEPvjS1_j\0_ZN14keymasterutils14KeymasterUtilsC1Ev\0send_cmd_data\0";
+        let off_send_cmd = 1u32;
+        let off_ctor = (1 + b"_ZN14keymasterutils14KeymasterUtils8send_cmdEPvjS1_j\0".len()) as u32;
+        let off_data =
+            (off_ctor as usize + b"_ZN14keymasterutils14KeymasterUtilsC1Ev\0".len()) as u32;
+
+        let mut data = vec![0u8; 64];
+        data[..4].copy_from_slice(b"\x7fELF");
+        data[4] = 2; // ELF64
+        data[5] = 1; // little-endian
+
+        let dynstr_offset = data.len();
+        data.extend_from_slice(dynstr);
+
+        let dynsym_offset = data.len();
+        // 符号 1: STT_FUNC (2) -> 匹配 send_cmd
+        let mut sym = [0u8; SYMBOL_SIZE];
+        sym[0..4].copy_from_slice(&off_send_cmd.to_le_bytes());
+        sym[4] = (1 << 4) | STT_FUNC; // STB_GLOBAL | STT_FUNC
+        data.extend_from_slice(&sym);
+        // 符号 2: STT_FUNC (2) -> 不匹配 send_cmd
+        let mut sym = [0u8; SYMBOL_SIZE];
+        sym[0..4].copy_from_slice(&off_ctor.to_le_bytes());
+        sym[4] = (1 << 4) | STT_FUNC;
+        data.extend_from_slice(&sym);
+        // 符号 3: STT_OBJECT (1) -> 非函数，即使包含 send_cmd 也应忽略
+        let mut sym = [0u8; SYMBOL_SIZE];
+        sym[0..4].copy_from_slice(&off_data.to_le_bytes());
+        sym[4] = (1 << 4) | 1;
+        data.extend_from_slice(&sym);
+        let dynsym_size = data.len() - dynsym_offset;
+
+        let shoff = data.len();
+        data[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+        data[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        data[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+
+        // Section 0: SHT_NULL
+        data.extend_from_slice(&[0u8; 64]);
+        // Section 1: SHT_STRTAB (3)
+        let mut sh_str = [0u8; 64];
+        sh_str[4..8].copy_from_slice(&3u32.to_le_bytes());
+        sh_str[24..32].copy_from_slice(&(dynstr_offset as u64).to_le_bytes());
+        sh_str[32..40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes());
+        data.extend_from_slice(&sh_str);
+        // Section 2: SHT_DYNSYM (11), sh_link = 1
+        let mut sh_sym = [0u8; 64];
+        sh_sym[4..8].copy_from_slice(&SHT_DYNSYM.to_le_bytes());
+        sh_sym[24..32].copy_from_slice(&(dynsym_offset as u64).to_le_bytes());
+        sh_sym[32..40].copy_from_slice(&(dynsym_size as u64).to_le_bytes());
+        sh_sym[40..44].copy_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&sh_sym);
+
+        let found = parse(&data, "send_cmd").expect("valid ELF64");
+        assert_eq!(
+            found,
+            vec!["_ZN14keymasterutils14KeymasterUtils8send_cmdEPvjS1_j"]
+        );
     }
 }

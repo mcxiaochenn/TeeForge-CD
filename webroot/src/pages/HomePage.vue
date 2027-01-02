@@ -65,14 +65,6 @@ const modeLabel = computed(() => {
           :disabled="hostMissing"
           to="/rkp"
         />
-        <NavRow
-          icon="download"
-          :title="t('entry.update.title')"
-          :description="t('entry.update.desc')"
-          :badge="session.data ? formatVersion(session.data.module.version) : undefined"
-          :disabled="hostMissing"
-          to="/update"
-        />
       </div>
     </SectionCard>
 

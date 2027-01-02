@@ -10,9 +10,11 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 const MAX_DOWNLOAD: usize = 2 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn without_ascii_whitespace(data: &[u8]) -> Cow<'_, [u8]> {
     if data.iter().any(u8::is_ascii_whitespace) {
@@ -125,10 +127,7 @@ fn slot_filename(month: &str, slot: u8) -> Result<String> {
         format!("{month}_slot_{slot}")
     };
     let digest = Sha256::digest(input.as_bytes());
-    Ok(digest[..6]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(crate::hex_encode(&digest[..6]))
 }
 
 pub(crate) fn read_limited(mut reader: impl Read) -> Result<Vec<u8>> {
@@ -149,47 +148,55 @@ pub(crate) fn read_limited(mut reader: impl Read) -> Result<Vec<u8>> {
 }
 
 fn try_download(program: &Path, args: &[&str], url: &str) -> Result<Vec<u8>> {
+    try_download_bounded(program, args, url, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD)
+}
+
+fn try_download_bounded(
+    program: &Path,
+    args: &[&str],
+    url: &str,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .arg(url)
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| TfError::from(error).context(program.display()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| TfError::new("无法读取下载输出 [Unable to read download output]"))?;
-    let data = read_limited(stdout);
-    if data.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    if !status.success() {
+    command.args(args).arg(url);
+    let label = program.to_string_lossy();
+    let output = process::run_bounded(
+        command,
+        &label,
+        timeout,
+        limit,
+        "下载 Keybox [Download keybox]",
+    )?;
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(128);
+        let stderr = process::stderr_summary_bounded(&output.stderr, 200);
+        let detail = if stderr.is_empty() {
+            String::new()
+        } else {
+            format!(": {stderr}")
+        };
         return Err(TfError::new(format!(
-            "下载工具退出码 {} [Downloader exit code {}]",
-            status.code().unwrap_or(128),
-            status.code().unwrap_or(128)
+            "下载工具退出码 {code} [Downloader exit code {code}]{detail}"
         )));
     }
-    data
+    if output.stdout.is_empty() {
+        return Err(TfError::new("下载结果为空 [Downloaded response is empty]"));
+    }
+    Ok(output.stdout)
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
     let mut tools: Vec<(PathBuf, Vec<&str>, &str)> = vec![
-        ("wget".into(), vec!["-qO-"], "wget"),
-        ("curl".into(), vec!["-fsSL"], "curl"),
+        ("wget".into(), vec!["-q", "-T", "30", "-O", "-"], "wget"),
+        (
+            "curl".into(),
+            vec!["-fsSL", "--connect-timeout", "10", "--max-time", "30"],
+            "curl",
+        ),
     ];
-    for (dir, label) in [
-        ("/data/adb/ksu/bin", "KernelSU busybox wget"),
-        ("/data/adb/ap/bin", "APatch busybox wget"),
-        ("/data/adb/magisk", "Magisk busybox wget"),
-    ] {
-        if Path::new(dir).is_dir() {
-            tools.push((Path::new(dir).join("busybox"), vec!["wget", "-qO-"], label));
-        }
+    for (busybox, label) in process::manager_busybox_paths() {
+        tools.push((busybox, vec!["wget", "-q", "-T", "30", "-O", "-"], label));
     }
     download_with(tools, |program, args| try_download(program, args, url))
 }
@@ -306,23 +313,14 @@ struct KeyboxUpdate {
 }
 
 fn selection_bytes(path: &Path, config: &Config) -> Result<Vec<u8>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let mut lines: Vec<String> = text
-        .lines()
-        .filter(|line| {
-            !line.split_once('=').is_some_and(|(key, _)| {
-                matches!(key.trim(), "keybox_source" | "keybox_remote_slot")
-            })
-        })
-        .map(str::to_owned)
-        .collect();
-    lines.push(format!("keybox_source={}", config.keybox_source.label()));
-    lines.push(format!("keybox_remote_slot={}", config.keybox_remote_slot));
-    Ok(format!("{}\n", lines.join("\n")).into_bytes())
+    let slot = config.keybox_remote_slot.to_string();
+    crate::config::render_updated_keys(
+        path,
+        &[
+            ("keybox_source", config.keybox_source.label()),
+            ("keybox_remote_slot", &slot),
+        ],
+    )
 }
 
 fn install_keyboxes_with(
@@ -781,6 +779,7 @@ mod tests {
     #[test]
     fn ci_python_to_module_decode_install_and_readback() {
         use std::io::Write;
+        use std::process::Stdio;
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/scripts/keybox_sync.py");
         let dir = directory("ci-roundtrip");
@@ -1027,5 +1026,32 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_download_preserves_size_limit_error_and_times_out() {
+        let oversized = try_download_bounded(
+            Path::new("sh"),
+            &["-c", "printf '0123456789abcdef0123456789abcdef'"],
+            "ignored",
+            Duration::from_secs(2),
+            16,
+        )
+        .expect_err("oversized download must fail")
+        .to_string();
+        assert!(oversized.contains("输出超过限制"), "{oversized}");
+        assert!(!oversized.contains("退出码 128"), "{oversized}");
+
+        let timed_out = try_download_bounded(
+            Path::new("sh"),
+            &["-c", "sleep 2"],
+            "ignored",
+            Duration::from_millis(80),
+            1024,
+        )
+        .expect_err("hung download must time out")
+        .to_string();
+        assert!(timed_out.contains("执行超时"), "{timed_out}");
     }
 }

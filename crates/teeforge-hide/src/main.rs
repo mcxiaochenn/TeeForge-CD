@@ -118,7 +118,34 @@ fn run() -> i32 {
     }
 
     let tool = resetprop::find_tool();
+    let needs_changes =
+        plan.assignments.iter().any(|item| item.needs_write) || !plan.deletes.is_empty();
+    if !needs_changes && !resetprop::tool_exists(&tool) {
+        let reason = format!(
+            "resetprop 不可用 [resetprop unavailable]: {}",
+            tool.display()
+        );
+        log(Level::Error, &reason);
+        write_state(
+            &format!("stage={} error=resetprop-unavailable", args.stage.label()),
+            &[reason],
+        );
+        return 1;
+    }
+
     let outcome = plan.execute(&tool, args.verbose);
+    if let Some(reason) = &outcome.tool_unavailable {
+        log(
+            Level::Error,
+            format!("resetprop 不可用 [resetprop unavailable]: {reason}"),
+        );
+        write_state(
+            &format!("stage={} error=resetprop-unavailable", args.stage.label()),
+            std::slice::from_ref(reason),
+        );
+        return 1;
+    }
+
     let mismatches = verify(&plan);
 
     let uptime = log::uptime_secs().map_or_else(|| "?".to_string(), |value| format!("{value}s"));
@@ -183,43 +210,95 @@ fn run() -> i32 {
     if args.strict { 1 } else { 0 }
 }
 
-/// 回读校验：只检查本轮真的写过的属性，值仍不一致说明写入没有生效。
-/// Readback check: only properties written this round; a stale value means it did not stick.
+/// 回读校验：检查本轮写过的属性（含值不符与属性消失）以及应删除的属性是否仍残留。
+/// Readback check: verifies written properties (mismatch or vanished) and ensures deleted properties are gone.
 fn verify(plan: &props::Plan) -> Vec<String> {
     let Ok(after) = resetprop::dump() else {
         return vec!["写入后无法回读 [cannot re-read properties after writing]".to_owned()];
     };
-    plan.assignments
+    verify_against(plan, &after.entries)
+}
+
+fn verify_against(plan: &props::Plan, after: &[(String, String)]) -> Vec<String> {
+    let lookup = after
         .iter()
-        .filter(|assignment| assignment.needs_write)
-        .filter_map(|assignment| {
-            let actual = after
-                .entries
-                .iter()
-                .find(|(name, _)| name == &assignment.name)
-                .map(|(_, value)| value.clone())?;
-            (actual != assignment.value).then(|| {
-                format!(
-                    "{}: 期望 {} 实际 {} [expected {} got {}]",
-                    assignment.name, assignment.value, actual, assignment.value, actual
-                )
-            })
-        })
-        .collect()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut mismatches = Vec::new();
+    for assignment in plan.assignments.iter().filter(|item| item.needs_write) {
+        match lookup.get(assignment.name.as_str()) {
+            Some(&actual) if actual == assignment.value => {}
+            Some(&actual) => mismatches.push(format!(
+                "{}: 期望 {} 实际 {} [expected {} got {}]",
+                assignment.name, assignment.value, actual, assignment.value, actual
+            )),
+            None => mismatches.push(format!(
+                "{}: 写入后属性消失，期望 {} [property vanished after write; expected {}]",
+                assignment.name, assignment.value, assignment.value
+            )),
+        }
+    }
+    for name in &plan.deletes {
+        if let Some(&actual) = lookup.get(name.as_str()) {
+            mismatches.push(format!(
+                "{name}: 删除后仍存在（当前值 {actual}）[still present after delete; value {actual}]"
+            ));
+        }
+    }
+    mismatches
 }
 
 fn write_state(summary: &str, verify_lines: &[String]) {
-    let path = Path::new(STATE_FILE);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = write_state_to(Path::new(STATE_FILE), summary, verify_lines);
+}
+
+/// 同目录临时文件 + fsync + rename 原子写入状态文件，避免半写入或崩溃损坏。
+/// Atomically write the state file via same-directory temp file, fsync, and rename.
+fn write_state_to(path: &Path, summary: &str, verify_lines: &[String]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let mut body = format!("{summary}\n");
     for line in verify_lines {
         body.push_str("verify: ");
         body.push_str(line);
         body.push('\n');
     }
-    let _ = fs::write(path, body);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "hide-state".to_owned());
+    for attempt in 0..32u32 {
+        let temp = parent.join(format!(".{name}.tmp.{}.{attempt}", process::id()));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, path)?;
+            #[cfg(unix)]
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        return result;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "unable to allocate temp file for hide-state",
+    ))
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -348,5 +427,104 @@ mod tests {
         assert!(parse(&["--stage", "boot"]).is_err());
         assert!(parse(&["--config"]).is_err());
         assert!(parse(&["--nope"]).is_err());
+    }
+
+    #[test]
+    fn verify_detects_value_mismatch_vanished_property_and_surviving_delete() {
+        let plan = props::Plan {
+            assignments: vec![
+                props::Assignment {
+                    name: "ro.boot.flash.locked".into(),
+                    value: "1".into(),
+                    needs_write: true,
+                },
+                props::Assignment {
+                    name: "ro.boot.verifiedbootstate".into(),
+                    value: "green".into(),
+                    needs_write: true,
+                },
+                props::Assignment {
+                    name: "ro.secure".into(),
+                    value: "1".into(),
+                    needs_write: true,
+                },
+                props::Assignment {
+                    name: "ro.debuggable".into(),
+                    value: "0".into(),
+                    needs_write: false,
+                },
+            ],
+            deletes: vec![
+                "ro.build.selinux".into(),
+                "ro.boot.verifiedbooterror".into(),
+            ],
+            missing: Vec::new(),
+            absent_deletes: 0,
+        };
+        let after = vec![
+            // 匹配
+            ("ro.boot.flash.locked".into(), "1".into()),
+            // 值不一致
+            ("ro.boot.verifiedbootstate".into(), "orange".into()),
+            // ro.secure 消失（不在 after 中）
+            // ro.build.selinux 删除后仍存在
+            ("ro.build.selinux".into(), "1".into()),
+        ];
+        let mismatches = verify_against(&plan, &after);
+        assert_eq!(mismatches.len(), 3, "{mismatches:?}");
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| m.contains("ro.boot.verifiedbootstate") && m.contains("orange"))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| m.contains("ro.secure") && m.contains("消失"))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| m.contains("ro.build.selinux") && m.contains("删除后仍存在"))
+        );
+    }
+
+    #[test]
+    fn plan_execute_marks_missing_resetprop_as_unavailable() {
+        let plan = props::Plan {
+            assignments: vec![
+                props::Assignment {
+                    name: "ro.boot.flash.locked".into(),
+                    value: "1".into(),
+                    needs_write: true,
+                },
+                props::Assignment {
+                    name: "ro.boot.verifiedbootstate".into(),
+                    value: "green".into(),
+                    needs_write: true,
+                },
+            ],
+            deletes: vec!["ro.build.selinux".into()],
+            missing: Vec::new(),
+            absent_deletes: 0,
+        };
+        let outcome = plan.execute(Path::new("teeforge-missing-resetprop"), false);
+        assert!(outcome.tool_unavailable.is_some());
+        // 首条就因工具不可用中止，不会重复失败全部条目。
+        assert_eq!(outcome.failed, 1);
+    }
+
+    #[test]
+    fn write_state_is_atomic_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("teeforge-hide-state-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("hide-state");
+        write_state_to(&state, "stage=early applied=1", &["line1".into()]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&state).unwrap(),
+            "stage=early applied=1\nverify: line1\n"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

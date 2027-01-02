@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 
-const MODULE_PROP: &str = "/data/adb/modules/teeforge_cd/module.prop";
+pub(crate) const MODULE_PROP: &str = "/data/adb/modules/teeforge_cd/module.prop";
 
 /// `getprop` 全量输出解析成键值表。
-fn properties() -> BTreeMap<String, String> {
+pub(crate) fn properties() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let Ok(output) = process::output("getprop", std::iter::empty::<&str>()) else {
         return map;
@@ -78,7 +78,7 @@ pub(crate) fn bootstrap_value(config: &Config) -> Value {
         market.to_owned()
     };
     let (version, version_code) = module_identity();
-    let diagnosis = rkp::diagnose();
+    let diagnosis = rkp::diagnose_with_props(&props);
     let artifacts_dir = config.rkp_dir.join("keybox.xml");
 
     logging::log(Level::Debug, "首屏信息采集完成 [bootstrap collected]");
@@ -111,7 +111,6 @@ pub(crate) fn bootstrap_value(config: &Config) -> Value {
             "keybox_source": config.keybox_source.label(),
             "keybox_remote_slot": config.keybox_remote_slot,
             "target_mode": config.target_mode.label(),
-            "update_channel": config.update_channel.label(),
         },
         "capabilities": {
             "rkp_platform": rkp::device_path_supported(),

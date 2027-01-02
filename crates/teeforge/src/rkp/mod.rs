@@ -25,10 +25,10 @@
 use crate::config::Config;
 use crate::error::{Result, TfError};
 use crate::logging::{self, Level};
-use crate::process;
 use p256::SecretKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -216,11 +216,49 @@ fn save(config: &Config, issued: &Issued) -> Result<SavedArtifacts> {
         serde_json::to_string_pretty(&meta_value).unwrap_or_default()
     );
 
-    // 三个文件都是私钥材料，统一 0600 + 原子替换。
-    // All three files contain private material: 0600 and atomic replace.
-    crate::atomic_file::write_private(&keybox, issued.keybox_xml.as_bytes())?;
-    crate::atomic_file::write_private(&chain, issued.chain_pem.as_bytes())?;
-    crate::atomic_file::write_private(&meta, meta_text.as_bytes())?;
+    // 三个文件都是私钥材料，统一 0600 + 原子替换；任一步失败回滚本轮已写文件，避免产物与元数据失配。
+    // All three files hold private material: 0600 + atomic replace with rollback on partial failure.
+    let files = [
+        (&keybox, issued.keybox_xml.as_bytes()),
+        (&chain, issued.chain_pem.as_bytes()),
+        (&meta, meta_text.as_bytes()),
+    ];
+    let mut snapshots: Vec<(&PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(files.len());
+    for (path, _) in &files {
+        let existing = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(TfError::staged(
+                    "keybox",
+                    "save_failed",
+                    format!("读取现有 RKP 产物失败 [cannot read existing RKP artifact]: {error}"),
+                )
+                .with_raw(json!({ "path": path.display().to_string() })));
+            }
+        };
+        snapshots.push((path, existing));
+    }
+    for (index, (path, bytes)) in files.iter().enumerate() {
+        if let Err(error) = crate::atomic_file::write_private(path, bytes) {
+            for (prev_path, prev_bytes) in snapshots[..index].iter().rev() {
+                match prev_bytes {
+                    Some(old) => {
+                        let _ = crate::atomic_file::write_private(prev_path, old);
+                    }
+                    None => {
+                        let _ = fs::remove_file(prev_path);
+                    }
+                }
+            }
+            return Err(TfError::staged(
+                "keybox",
+                "save_failed",
+                format!("写入 RKP 产物失败 [cannot write RKP artifact]: {error}"),
+            )
+            .with_raw(json!({ "path": path.display().to_string() })));
+        }
+    }
     logging::log(
         Level::Info,
         format!(
@@ -236,13 +274,20 @@ fn save(config: &Config, issued: &Issued) -> Result<SavedArtifacts> {
     })
 }
 
-/// 只读探测：不联网、不调用 TA。
+/// 只读探测：不联网、不调用 TA。复用单次全量 `getprop` 快照。
 pub(crate) fn diagnose() -> Diagnosis {
+    let props = crate::info::properties();
+    diagnose_with_props(&props)
+}
+
+/// 复用调用方已采集的 `getprop` 快照，避免重复 fork。
+pub(crate) fn diagnose_with_props(props: &BTreeMap<String, String>) -> Diagnosis {
+    let prop = |name: &str| props.get(name).cloned().unwrap_or_default();
     let arm64_android = device_path_supported();
     let library_present = Path::new(VENDOR_LIBRARY).is_file();
     let device_present = Path::new(SMCINVOKE).exists();
-    let fingerprint = getprop("ro.build.fingerprint");
-    let detection = soc::detect();
+    let fingerprint = prop("ro.build.fingerprint");
+    let detection = soc::detect_with_props(props);
     let mut blockers = Vec::new();
     if !arm64_android {
         blockers.push((
@@ -281,8 +326,8 @@ pub(crate) fn diagnose() -> Diagnosis {
         arm64_android,
         library_present,
         device_present,
-        manufacturer: getprop("ro.soc.manufacturer"),
-        soc_model: getprop("ro.soc.model"),
+        manufacturer: prop("ro.soc.manufacturer"),
+        soc_model: prop("ro.soc.model"),
         fingerprint,
         detection,
         blockers,
@@ -373,7 +418,7 @@ pub(crate) fn delete_artifacts(config: &Config) -> Result<Value> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(TfError::staged(
-                "artifacts",
+                "keybox",
                 "delete_failed",
                 format!("无法删除 RKP 目录 [cannot delete RKP dir]: {error}"),
             )
@@ -491,16 +536,29 @@ fn directory_size(directory: &Path) -> u64 {
 }
 
 fn generate_key() -> Result<SecretKey> {
-    let mut file = fs::File::open("/dev/urandom")
-        .map_err(|error| TfError::new(format!("无法读取 /dev/urandom [urandom]: {error}")))?;
+    let mut file = fs::File::open("/dev/urandom").map_err(|error| {
+        TfError::staged(
+            "keybox",
+            "keygen_failed",
+            format!("无法读取 /dev/urandom [urandom]: {error}"),
+        )
+    })?;
     for _ in 0..8 {
         let mut bytes = [0u8; 32];
-        file.read_exact(&mut bytes)?;
+        file.read_exact(&mut bytes).map_err(|error| {
+            TfError::staged(
+                "keybox",
+                "keygen_failed",
+                format!("读取 /dev/urandom 失败 [urandom read]: {error}"),
+            )
+        })?;
         if let Ok(key) = SecretKey::from_slice(&bytes) {
             return Ok(key);
         }
     }
-    Err(TfError::new(
+    Err(TfError::staged(
+        "keybox",
+        "keygen_failed",
         "无法生成有效 P-256 私钥 [key generation failed]",
     ))
 }
@@ -509,19 +567,8 @@ fn work_dir(config: &Config) -> PathBuf {
     config.keybox_dir.join("tmp")
 }
 
-fn getprop(name: &str) -> String {
-    process::output("getprop", [name])
-        .ok()
-        .and_then(|output| process::stdout_text(output, name).ok())
-        .map(|value| value.trim().to_owned())
-        .unwrap_or_default()
-}
-
 fn hex_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::hex_encode(&Sha256::digest(bytes))
 }
 
 fn now() -> u64 {
@@ -547,13 +594,17 @@ pub(super) fn unique_dir(root: &Path) -> Result<PathBuf> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                return Err(TfError::new(format!(
-                    "无法创建 RKP 临时目录 [cannot create RKP temp dir]: {error}"
-                )));
+                return Err(TfError::staged(
+                    "ta",
+                    "temp_dir",
+                    format!("无法创建 RKP 临时目录 [cannot create RKP temp dir]: {error}"),
+                ));
             }
         }
     }
-    Err(TfError::new(
+    Err(TfError::staged(
+        "ta",
+        "temp_dir",
         "无法创建唯一 RKP 临时目录 [cannot allocate a unique RKP temp dir]",
     ))
 }
@@ -580,18 +631,7 @@ fn restrict_directory(_path: &Path) {
 }
 
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    crate::atomic_file::write_private(path, bytes)
 }
 
 #[cfg(test)]

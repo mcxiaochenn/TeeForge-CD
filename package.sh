@@ -13,4 +13,4 @@ if [ "${1:-}" = "--clean" ]; then
     shift
 fi
 [ "$#" -eq 0 ] || { echo "未知参数 [Unknown argument]: $1" >&2; exit 2; }
-cargo run -p xtask -- package
+cargo run --locked -p xtask -- package

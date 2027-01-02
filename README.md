@@ -15,7 +15,7 @@
 - 设备端 RKP 签发：仅限高通 arm64，调用本机 Keymint TA 向 Google RKP 申请本机专属证书链，产物与安装解耦。
 - 目标作用域：全量（auto）或手动勾选（manual），手动选择保存在本机，重启后保持。
 - OMK 作用域适配：安装时检测并固化启用状态，只维护 `injector.toml` 的 `scoop`。
-- 模块自更新：WebUI 检查更新，走自建 CDN，校验清单 sha256 后调用管理器安装。
+- 模块更新：通过 `module.prop` 的 `updateJson` 对接 KernelSU / Magisk / APatch 管理器内置更新。
 - 操作入口：模块 Action（音量键菜单）、WebUI、设备端 CLI。
 
 ## 兼容性与前置条件
@@ -84,7 +84,7 @@ su -c '/data/adb/modules/teeforge_cd/runtime/teeforge-hide'
 
 - 开机自动：post-fs-data 阶段弱隐一次；开机完成后更新模块描述、二次弱隐、更新目标配置。
 - 模块 Action：音量键两级菜单（音量下切换、音量上确认、15 秒无操作取消）。先确认是否执行，再选“一键更新目标作用域和 Keybox”“更新目标作用域”或“更新 Keybox”；涉及 Keybox 时先选来源。一键流程先写目标配置，目标配置失败就跳过 Keybox 并返回非零。日志写入 `/data/adb/teeforge/logs/action-*.log`。
-- WebUI：顶部设备信息栏，下面四个入口——更新目标作用域、Keybox 配置、本机 RKP 签发、模块与更新。
+- WebUI：顶部设备信息栏，下面三个入口——更新目标作用域、Keybox 配置、本机 RKP 签发。
 - CLI：终端操作和问题定位，命令见下。
 
 Keybox 选远程池时可选槽位 1/2/3（默认 1），安装成功后记住来源和槽位。内容相同的文件默认跳过；“强制拉取并替换”会重新请求并重写模块副本及所有已检测到的后端。所选槽位当月未发布时沿用该槽位最近已发布的版本（实际月份写入日志），失败不换槽；下载、校验或写入失败保留旧数据。格式有效不代表未吊销、后端接受或通过外部检测。
@@ -101,7 +101,6 @@ su -c '/data/adb/modules/teeforge_cd/runtime/teeforge --keybox --source rkp'
 su -c '/data/adb/modules/teeforge_cd/runtime/teeforge --rkp-status'
 su -c '/data/adb/modules/teeforge_cd/runtime/teeforge --rkp-issue'
 su -c '/data/adb/modules/teeforge_cd/runtime/teeforge --target-list --json'
-su -c '/data/adb/modules/teeforge_cd/runtime/teeforge --self-update check'
 su -c '/data/adb/modules/teeforge_cd/runtime/teeforge --help'
 ```
 
@@ -139,23 +138,21 @@ debug=0
 blhide=1
 keybox_source=remote
 target_mode=auto
-update_channel=stable
 ```
 
-- `debug=1`：运行日志写入 `/data/adb/teeforge/logs/`。
+- `debug=1`：开启 `DEBUG` 级别日志并写入 `/data/adb/teeforge/logs/`。
 - `blhide=0`：关闭全部 BL 弱化；`blhide_*` 分类开关同样只由 `runtime/teeforge-hide` 读取。
 - `keybox_source=remote|rkp`：Keybox 来源，默认 `remote`。
 - `target_mode=auto|manual`：`auto` 写入全部用户应用；`manual` 只写 `/data/adb/teeforge/target-selection.json` 中的集合，WebUI 手动勾选写这里。
-- `update_channel=stable|dev`：WebUI 更新检查通道；`update_base` 默认 `https://teeforge.mcxiaochen.top/files/update`。
 - `rkp_server`：默认 `https://remoteprovisioning.googleapis.com/v1`，仅调试或自建代理时修改。
 - `omk_enabled` 由安装器固化（默认 0），用户配置可覆盖；`omk_injector_config` 默认 `/data/misc/keystore/omk/injector.toml`。
-- 旧键 `rkp_mode`、`rkp_refresh_days`、`prop_tool`、`blhide_compact` 只为兼容解析，不再生效，也不再生成。
+- 旧键 `rkp_mode`、`rkp_refresh_days`、`prop_tool`、`blhide_compact`、`update_channel`、`update_base`、`update_dir` 只为兼容解析，不再生效，也不再生成。
 
 `/data/adb/teeforge/sys.conf` 由安装器维护，不要手动编辑。修改后的配置在下一次命令或开机服务执行时生效。数据流与安全边界见[当前架构](docs/project/ARCHITECTURE.md)。
 
 ## 更新、卸载与恢复
 
-更新：从稳定 Release 或管理器的稳定入口安装新版。已有 `config.conf` 默认保留，其他运行时数据清理；安装时选“全部清除”会删除 `/data/adb/teeforge/` 下全部配置、日志和缓存。
+更新：在 KernelSU / Magisk / APatch 管理器内直接检查并安装更新（由 `updateJson` 提供），或从稳定 Release 下载 ZIP 安装。升级默认保留 `config.conf`、`target-selection.json` 与 `RKP/` 产物，清理旧日志与缓存；安装时选“全部清除”会删除 `/data/adb/teeforge/` 下全部配置、日志、产物和缓存。
 
 卸载：在管理器卸载后重启。卸载脚本删除整个 `/data/adb/teeforge/`（含配置、日志、本地 Keybox 副本），需要保留先自行备份。目标模块的 `target.txt`、`keybox.xml`、teesim 配置和 OMK 的 `injector.toml` 不会删除，确认不再需要时自行备份后清理。
 

@@ -1,11 +1,12 @@
-## TeeForge-CD Dev v0.8.2-d3f59c5
+## TeeForge-CD Dev v0.8.2-e21d201
 
 ### 构建信息 Build Info
-- Version: `v0.8.2-d3f59c5`
-- Version Code: `198`
-- Commit: `d3f59c5`
+- Version: `v0.8.2-e21d201`
+- Version Code: `199`
+- Commit: `e21d201`
 
 ### 最近提交 Recent Commits
+- e21d201 ci: workflow 防注入、发布门禁、--locked 与 NDK 校验
 - d3f59c5 fix: 全项目 review P0/P1 修复，移除 WebUI 自更新链路 (#7)
 - 6f4c212 keybox: sync status 2027-01-01 [auto]
 - 726d8a7 keybox: sync status 2026-12-30 [auto]
@@ -25,4 +26,3 @@
 - 2d5e85e fix(webui): 修正 runtime 布局下的二进制路径
 - 26aa4ff docs: 重构 README，精简重复内容并修正事实错误
 - 0f7f5e3 keybox: sync status 2026-11-01 [auto]
-- 55459ce release: v0.8.0（弱隐 BL 独立二进制与 runtime 布局）

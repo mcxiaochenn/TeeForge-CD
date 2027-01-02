@@ -366,8 +366,17 @@ mod full {
     }
 
     pub(super) fn issue_and_save(config: &Config) -> Result<SavedArtifacts> {
+        issue_and_save_with(config, issue)
+    }
+
+    pub(super) fn issue_and_save_with(
+        config: &Config,
+        produce: impl FnOnce(&Config) -> Result<Issued>,
+    ) -> Result<SavedArtifacts> {
+        // 联网与 TA 签发均在锁外执行；仅产物落盘时加锁，避免弱网长时间占锁阻塞其他写操作。
+        // Perform network and TA issuance outside the lock; hold the lock only while committing artifacts.
+        let issued = produce(config)?;
         let _guard = lock::acquire(&config.lock_path(), lock::DEFAULT_TIMEOUT)?;
-        let issued = issue(config)?;
         save(config, &issued)
     }
 
@@ -1014,6 +1023,42 @@ mod tests {
         assert!(!root.exists());
         // 目录不存在时删除仍然成功（幂等）。
         assert!(delete_artifacts(&config).is_ok());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rkp_issuance_runs_outside_lock_and_commits_under_lock() {
+        let base =
+            std::env::temp_dir().join(format!("teeforge-rkp-lock-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let config = Config {
+            rkp_dir: base.join("RKP"),
+            keybox_dir: base.join("keybox"),
+            ..Config::default()
+        };
+        let lock_path = config.lock_path();
+        let mut lock_free_during_issue = false;
+        let saved = full::issue_and_save_with(&config, |_| {
+            let concurrent = lock::acquire(&lock_path, std::time::Duration::from_millis(100));
+            lock_free_during_issue = concurrent.is_ok();
+            drop(concurrent);
+            Ok(full::Issued {
+                keybox_xml: "<AndroidAttestation/>".into(),
+                chain_pem: "-----BEGIN CERTIFICATE-----\n".into(),
+                device_id: "1A2B".into(),
+                certificates: 2,
+                not_before: 1_767_225_600,
+                not_after: 2_082_758_400,
+                fingerprint: "brand/device".into(),
+                duration_ms: 12,
+                frame_layout: "status+len",
+                ta_variant: "baseline",
+            })
+        })
+        .expect("issue and save succeeds");
+        assert!(lock_free_during_issue);
+        assert!(saved.keybox.is_file());
         let _ = fs::remove_dir_all(&base);
     }
 

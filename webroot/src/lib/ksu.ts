@@ -12,7 +12,7 @@ export const CONFIG = DATA_DIR + '/config.conf';
 // Since v0.8.0 the installer flattens binaries into runtime/; the WebUI must use that path.
 export const TEEFORGE = MODDIR + '/runtime/teeforge';
 
-const EXEC_TIMEOUT_MS = 60_000;
+export const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
 
 export interface ExecResult {
   code: number;
@@ -45,13 +45,18 @@ export function hasHost(): boolean {
 
 let callbackSeq = 0;
 
-export function exec(command: string, options = '{}'): Promise<ExecResult> {
+export function exec(
+  command: string,
+  options = '{}',
+  timeoutMs = DEFAULT_EXEC_TIMEOUT_MS,
+): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
     const bridge = host();
     if (!bridge) {
       reject(new Error('bridge-unavailable'));
       return;
     }
+    const effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_EXEC_TIMEOUT_MS;
     const callback = `tf_cb_${Date.now()}_${++callbackSeq}`;
     let settled = false;
     const win = window as unknown as Record<string, unknown>;
@@ -63,8 +68,12 @@ export function exec(command: string, options = '{}'): Promise<ExecResult> {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(`命令执行超时 [exec timed out after ${EXEC_TIMEOUT_MS / 1000}s]`));
-    }, EXEC_TIMEOUT_MS);
+      reject(
+        new Error(
+          `命令执行超时 [exec timed out after ${Math.round(effectiveTimeoutMs / 1000)}s]`,
+        ),
+      );
+    }, effectiveTimeoutMs);
 
     win[callback] = (code: number, stdout: string, stderr: string) => {
       if (settled) return;

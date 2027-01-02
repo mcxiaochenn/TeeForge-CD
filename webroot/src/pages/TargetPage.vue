@@ -19,10 +19,14 @@ const busy = ref(false);
 const error = ref('');
 const query = ref('');
 const selected = ref<Set<string>>(new Set());
+const selectionSynced = ref(false);
 const confirmOpen = ref(false);
 const mode = ref<'auto' | 'manual'>('auto');
 
 const isManual = computed(() => mode.value === 'manual');
+const canEditManual = computed(
+  () => isManual.value && selectionSynced.value && list.value !== null,
+);
 
 const filtered = computed(() => {
   const items = list.value?.packages ?? [];
@@ -59,7 +63,7 @@ function hideIcon(event: Event) {
 }
 
 function toggle(name: string) {
-  if (!isManual.value || busy.value) return;
+  if (!canEditManual.value || busy.value) return;
   const next = new Set(selected.value);
   if (next.has(name)) next.delete(name);
   else next.add(name);
@@ -67,7 +71,7 @@ function toggle(name: string) {
 }
 
 function toggleAll() {
-  if (!isManual.value || busy.value) return;
+  if (!canEditManual.value || busy.value) return;
   const next = new Set(selected.value);
   if (allSelected.value) {
     for (const item of filtered.value) next.delete(item.name);
@@ -77,7 +81,7 @@ function toggleAll() {
   selected.value = next;
 }
 
-async function load() {
+async function load(): Promise<boolean> {
   loading.value = true;
   error.value = '';
   try {
@@ -85,10 +89,14 @@ async function load() {
     list.value = data;
     mode.value = data.mode;
     selected.value = new Set(data.packages.filter((item) => item.selected).map((item) => item.name));
+    selectionSynced.value = true;
     const names = data.packages.map((item) => item.name);
     labels.value = await appLabels(names);
+    return true;
   } catch (failure) {
+    selectionSynced.value = false;
     error.value = formatApiError(failure);
+    return false;
   } finally {
     loading.value = false;
   }
@@ -96,6 +104,7 @@ async function load() {
 
 async function switchMode(next: string) {
   if (next === mode.value || busy.value) return;
+  const prevMode = mode.value;
   busy.value = true;
   error.value = '';
   try {
@@ -104,22 +113,34 @@ async function switchMode(next: string) {
       // 仅在首次切换且 selection_missing 时以全量已安装应用作为初始基线。
       try {
         await api.targetMode('manual');
-        mode.value = 'manual';
-        await load();
       } catch (failure) {
         if (failure instanceof ApiError && failure.code === 'selection_missing') {
-          const names = (list.value?.packages ?? []).map((item) => item.name);
+          if (!list.value) {
+            throw failure;
+          }
+          const names = list.value.packages.map((item) => item.name);
           await api.targetApply(names);
           mode.value = 'manual';
           selected.value = new Set(names);
-        } else {
-          throw failure;
+          selectionSynced.value = true;
+          await loadSession(true);
+          return;
         }
+        throw failure;
+      }
+      // 必须成功拉回已保存选集后再解锁手动编辑与应用；
+      // 若拉取失败则回滚前端 mode 并锁定应用，避免把 auto 全量选集误写覆盖已保存选集。
+      const loaded = await load();
+      if (!loaded) {
+        mode.value = prevMode;
+        selectionSynced.value = false;
+        return;
       }
     } else {
       await api.targetMode('auto');
       mode.value = 'auto';
       selected.value = new Set((list.value?.packages ?? []).map((item) => item.name));
+      selectionSynced.value = list.value !== null;
     }
     await loadSession(true);
   } catch (failure) {
@@ -130,7 +151,7 @@ async function switchMode(next: string) {
 }
 
 async function apply() {
-  if (!isManual.value || busy.value) return;
+  if (!canEditManual.value || busy.value) return;
   busy.value = true;
   error.value = '';
   try {
@@ -138,6 +159,7 @@ async function apply() {
     await api.targetApply(chosen);
     confirmOpen.value = false;
     mode.value = 'manual';
+    selectionSynced.value = true;
     if (list.value) {
       list.value = {
         ...list.value,
@@ -188,7 +210,7 @@ onMounted(load);
           class="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-faint"
         />
       </label>
-      <AppButton variant="tonal" size="sm" :disabled="!isManual || busy" @click="toggleAll">
+      <AppButton variant="tonal" size="sm" :disabled="!canEditManual || busy" @click="toggleAll">
         {{ allSelected ? t('common.clear') : t('common.selectAll') }}
       </AppButton>
     </div>
@@ -203,9 +225,21 @@ onMounted(load);
       </span>
     </div>
 
-    <p v-if="error" class="rounded-card bg-danger-soft px-4 py-3 text-xs leading-relaxed text-danger">
-      {{ error }}
-    </p>
+    <div
+      v-if="error"
+      class="flex items-center justify-between gap-3 rounded-card bg-danger-soft px-4 py-3 text-xs leading-relaxed text-danger"
+    >
+      <span>{{ error }}</span>
+      <button
+        v-if="!selectionSynced && !loading"
+        type="button"
+        class="shrink-0 font-semibold underline underline-offset-2"
+        :disabled="busy"
+        @click="load"
+      >
+        {{ t('common.retry') }}
+      </button>
+    </div>
 
     <div
       v-if="loading"
@@ -226,13 +260,13 @@ onMounted(load);
       <li v-for="item in filtered" :key="item.name">
         <label
           class="flex items-center gap-3 px-3 py-2.5 tap"
-          :class="isManual ? 'cursor-pointer hover:bg-sunken' : 'cursor-default opacity-80'"
+          :class="canEditManual ? 'cursor-pointer hover:bg-sunken' : 'cursor-default opacity-80'"
         >
           <input
             type="checkbox"
             class="peer sr-only"
             :checked="selected.has(item.name)"
-            :disabled="!isManual || busy"
+            :disabled="!canEditManual || busy"
             @change="toggle(item.name)"
           />
           <span
@@ -274,7 +308,7 @@ onMounted(load);
         {{ t('target.selected', { n: selectedCount }) }}
         <span class="text-faint">/ {{ list?.counts.installed ?? 0 }}</span>
       </span>
-      <AppButton size="md" :disabled="!isManual || busy" :loading="busy" @click="confirmOpen = true">
+      <AppButton size="md" :disabled="!canEditManual || busy" :loading="busy" @click="confirmOpen = true">
         {{ t('common.apply') }}
       </AppButton>
     </div>

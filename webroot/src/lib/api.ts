@@ -17,6 +17,11 @@ import {
 } from './ksu';
 
 const STREAM_IDLE_TIMEOUT_MS = 120_000;
+/** `callStream` 回退到一次性 `exec` 时的长命令超时，避免弱网 Keybox/RKP 被 60s 默认超时误杀。 */
+const LONG_EXEC_TIMEOUT_MS = 180_000;
+const KEYBOX_EXEC_TIMEOUT_MS = 120_000;
+const RKP_EXEC_TIMEOUT_MS = 180_000;
+const TARGET_WRITE_TIMEOUT_MS = 90_000;
 
 export interface ApiErrorPayload {
   stage?: string;
@@ -86,28 +91,29 @@ function parseEnvelope<T>(stdout: string, exitCode: number): T {
   return envelope.data as T;
 }
 
-/** 一次性执行，等待结果。 */
-export async function call<T>(args: string): Promise<T> {
+/** 一次性执行，等待结果；长命令可显式传入更长超时。 */
+export async function call<T>(args: string, timeoutMs?: number): Promise<T> {
   if (!hasHost()) {
     throw new ApiError({ message: 'bridge-unavailable', hint: 'common.bridgeUnavailable' });
   }
-  const result = await exec(command(args), JSON.stringify({ cwd: MODDIR }));
+  const result = await exec(command(args), JSON.stringify({ cwd: MODDIR }), timeoutMs);
   return parseEnvelope<T>(result.stdout, result.code);
 }
 
 /**
  * 流式执行：stderr 是进度日志，stdout 最后输出 JSON 信封。
- * 宿主没有 spawn 时退回一次性执行；同时设置空闲超时，避免宿主强杀子进程后永久卡在 busy 态。
+ * 宿主没有 spawn 时退回一次性执行并使用长命令超时；同时设置空闲超时，避免宿主强杀子进程后永久卡在 busy 态。
  */
 export async function callStream<T>(
   args: string,
   onLog?: (chunk: string) => void,
+  fallbackTimeoutMs = LONG_EXEC_TIMEOUT_MS,
 ): Promise<T> {
   if (!hasHost()) {
     throw new ApiError({ message: 'bridge-unavailable', hint: 'common.bridgeUnavailable' });
   }
   const child = spawn(command(args));
-  if (!child) return call<T>(args);
+  if (!child) return call<T>(args, fallbackTimeoutMs);
 
   return new Promise<T>((resolve, reject) => {
     let stdout = '';
@@ -325,10 +331,12 @@ export const api = {
   bootstrap: () => call<Bootstrap>('--bootstrap'),
 
   targetList: () => call<TargetList>('--target-list'),
-  targetMode: (mode: 'auto' | 'manual') => call<ModeResult>(`--target-mode ${mode}`),
+  targetMode: (mode: 'auto' | 'manual') =>
+    call<ModeResult>(`--target-mode ${mode}`, TARGET_WRITE_TIMEOUT_MS),
 
   rkpStatus: () => call<RkpStatus>('--rkp-status'),
-  rkpIssue: (onLog?: (chunk: string) => void) => callStream<RkpIssueResult>('--rkp-issue', onLog),
+  rkpIssue: (onLog?: (chunk: string) => void) =>
+    callStream<RkpIssueResult>('--rkp-issue', onLog, RKP_EXEC_TIMEOUT_MS),
   rkpArtifacts: () => call<RkpArtifacts>('--rkp-artifacts'),
   rkpDelete: () => call<{ deleted: boolean; freed_bytes: number }>('--rkp-delete'),
 
@@ -341,6 +349,7 @@ export const api = {
     callStream<KeyboxReport>(
       `--keybox --source ${source} --save-selection${source === 'remote' ? ` --remote-slot ${slot}${force ? ' --force' : ''}` : ''}`,
       onLog,
+      KEYBOX_EXEC_TIMEOUT_MS,
     ),
 
   /**
@@ -357,7 +366,11 @@ export const api = {
     const execOptions = JSON.stringify({ cwd: MODDIR });
 
     if (encoded.length <= BASE64_CHUNK_SIZE) {
-      const result = await exec(`printf '%s' '${encoded}' | base64 -d | ${applyCmd}`, execOptions);
+      const result = await exec(
+        `printf '%s' '${encoded}' | base64 -d | ${applyCmd}`,
+        execOptions,
+        TARGET_WRITE_TIMEOUT_MS,
+      );
       return parseEnvelope<ApplyResult>(result.stdout, result.code);
     }
 
@@ -374,7 +387,11 @@ export const api = {
           throw new ApiError({ message: append.stderr || '无法写入临时选择文件 [cannot write staging selection]' });
         }
       }
-      const result = await exec(`base64 -d < '${tmp}' | ${applyCmd}`, execOptions);
+      const result = await exec(
+        `base64 -d < '${tmp}' | ${applyCmd}`,
+        execOptions,
+        TARGET_WRITE_TIMEOUT_MS,
+      );
       return parseEnvelope<ApplyResult>(result.stdout, result.code);
     } finally {
       await exec(`rm -f '${tmp}'`, execOptions).catch(() => {});

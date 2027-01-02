@@ -3,6 +3,11 @@ use crate::log::{Level, log};
 use crate::resetprop;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// 连续属性超时熔断阈值：属性服务挂起时尽快收手，避免串行拖慢开机。
+/// Consecutive timeout circuit-breaker threshold to stop early if property service hangs.
+pub const MAX_CONSECUTIVE_TIMEOUTS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
@@ -285,6 +290,7 @@ pub struct Outcome {
     pub absent: usize,
     pub failures: Vec<String>,
     pub tool_unavailable: Option<String>,
+    pub aborted: Option<String>,
 }
 
 /// 判断 `ro.build.fingerprint` 是否包含非正式发行标识（userdebug/eng/test-keys/dev-keys）。
@@ -411,12 +417,31 @@ fn matches_build(name: &str, suffix: &str) -> bool {
 }
 
 impl Plan {
-    pub fn execute(&self, tool: &Path, verbose: bool) -> Outcome {
+    pub fn execute(&self, tool: &Path, verbose: bool, deadline: Option<Instant>) -> Outcome {
+        self.execute_with_limits(
+            tool,
+            verbose,
+            resetprop::PROP_OP_TIMEOUT,
+            deadline,
+            MAX_CONSECUTIVE_TIMEOUTS,
+        )
+    }
+
+    fn execute_with_limits(
+        &self,
+        tool: &Path,
+        verbose: bool,
+        op_timeout: Duration,
+        deadline: Option<Instant>,
+        max_consecutive_timeouts: usize,
+    ) -> Outcome {
         let mut outcome = Outcome {
             missing: self.missing.len(),
             absent: self.absent_deletes,
             ..Outcome::default()
         };
+        let mut consecutive_timeouts = 0usize;
+
         for assignment in &self.assignments {
             if !assignment.needs_write {
                 outcome.skipped += 1;
@@ -428,8 +453,22 @@ impl Plan {
                 }
                 continue;
             }
-            match resetprop::set(tool, &assignment.name, &assignment.value) {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                outcome.aborted = Some(
+                    "超过阶段全局时限，提前中止剩余属性写入 [stage deadline exceeded; remaining writes aborted]"
+                        .to_owned(),
+                );
+                return outcome;
+            }
+            match resetprop::set_with_timeouts(
+                tool,
+                &assignment.name,
+                &assignment.value,
+                op_timeout,
+                deadline,
+            ) {
                 Ok(()) => {
+                    consecutive_timeouts = 0;
                     outcome.applied += 1;
                     if verbose {
                         log(
@@ -446,7 +485,30 @@ impl Plan {
                     outcome.tool_unavailable = Some(error);
                     return outcome;
                 }
+                Err(resetprop::ExecError::Timeout(error)) => {
+                    outcome.failed += 1;
+                    outcome
+                        .failures
+                        .push(format!("{}: {error}", assignment.name));
+                    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                        outcome.aborted = Some(
+                            "超过阶段全局时限，提前中止剩余属性写入 [stage deadline exceeded; remaining writes aborted]"
+                                .to_owned(),
+                        );
+                        return outcome;
+                    }
+                    consecutive_timeouts += 1;
+                    if max_consecutive_timeouts > 0
+                        && consecutive_timeouts >= max_consecutive_timeouts
+                    {
+                        outcome.aborted = Some(format!(
+                            "连续 {consecutive_timeouts} 次属性操作超时，触发熔断中止 [aborted after {consecutive_timeouts} consecutive timeouts]"
+                        ));
+                        return outcome;
+                    }
+                }
                 Err(resetprop::ExecError::Failed(error)) => {
+                    consecutive_timeouts = 0;
                     outcome.failed += 1;
                     outcome
                         .failures
@@ -455,8 +517,16 @@ impl Plan {
             }
         }
         for name in &self.deletes {
-            match resetprop::delete(tool, name) {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                outcome.aborted = Some(
+                    "超过阶段全局时限，提前中止剩余属性删除 [stage deadline exceeded; remaining deletes aborted]"
+                        .to_owned(),
+                );
+                return outcome;
+            }
+            match resetprop::delete_with_timeouts(tool, name, op_timeout, deadline) {
                 Ok(()) => {
+                    consecutive_timeouts = 0;
                     outcome.removed += 1;
                     if verbose {
                         log(Level::Debug, format!("删除 [delete] {name}"));
@@ -468,7 +538,28 @@ impl Plan {
                     outcome.tool_unavailable = Some(error);
                     return outcome;
                 }
+                Err(resetprop::ExecError::Timeout(error)) => {
+                    outcome.failed += 1;
+                    outcome.failures.push(format!("{name}: {error}"));
+                    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                        outcome.aborted = Some(
+                            "超过阶段全局时限，提前中止剩余属性删除 [stage deadline exceeded; remaining deletes aborted]"
+                                .to_owned(),
+                        );
+                        return outcome;
+                    }
+                    consecutive_timeouts += 1;
+                    if max_consecutive_timeouts > 0
+                        && consecutive_timeouts >= max_consecutive_timeouts
+                    {
+                        outcome.aborted = Some(format!(
+                            "连续 {consecutive_timeouts} 次属性操作超时，触发熔断中止 [aborted after {consecutive_timeouts} consecutive timeouts]"
+                        ));
+                        return outcome;
+                    }
+                }
                 Err(resetprop::ExecError::Failed(error)) => {
+                    consecutive_timeouts = 0;
                     outcome.failed += 1;
                     outcome.failures.push(format!("{name}: {error}"));
                 }
@@ -698,5 +789,73 @@ mod tests {
         assert!(!matches_build("ro.build.type.extra", ".build.type"));
         assert!(!matches_build("vendor.build.type", ".build.type"));
         assert!(!matches_build("ro.system.extra.build.type", ".build.type"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn consecutive_timeouts_trip_circuit_breaker_and_global_deadline_aborts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("teeforge-hide-breaker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hang-resetprop");
+        let calls_file = dir.join("calls.log");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 2\n",
+                calls_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = Plan {
+            assignments: (1..=5)
+                .map(|idx| Assignment {
+                    name: format!("ro.test.prop{idx}"),
+                    value: "1".into(),
+                    needs_write: true,
+                })
+                .collect(),
+            deletes: vec!["ro.boot.verifiedbooterror".into()],
+            missing: Vec::new(),
+            absent_deletes: 0,
+            warnings: Vec::new(),
+        };
+
+        // 连续 2 次超时触发熔断，不再执行第 3~5 条及删除。
+        let outcome = plan.execute_with_limits(
+            &script,
+            false,
+            Duration::from_millis(50),
+            None,
+            MAX_CONSECUTIVE_TIMEOUTS,
+        );
+        assert!(
+            outcome
+                .aborted
+                .as_deref()
+                .is_some_and(|s| s.contains("熔断"))
+        );
+        assert_eq!(outcome.failed, 2);
+        let recorded = std::fs::read_to_string(&calls_file).unwrap();
+        assert_eq!(recorded.lines().count(), 2);
+
+        // 全局 deadline 到期即立刻中止剩余操作。
+        let _ = std::fs::remove_file(&calls_file);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let deadline_outcome =
+            plan.execute_with_limits(&script, false, Duration::from_secs(5), Some(deadline), 10);
+        assert!(
+            deadline_outcome
+                .aborted
+                .as_deref()
+                .is_some_and(|s| s.contains("全局时限"))
+        );
+        assert_eq!(deadline_outcome.failed, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

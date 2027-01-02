@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 const DEFAULT_CONFIG: &str = "/data/adb/teeforge/config.conf";
 const STATE_FILE: &str = "/data/adb/teeforge/hide-state";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// early 阶段在 post-fs-data 同步阻塞开机，设定严格全局时限兜底；late 阶段放宽至 30s。
+/// Enforce a strict global budget in synchronous early boot; allow a wider budget in late stage.
+const EARLY_STAGE_BUDGET: Duration = Duration::from_secs(15);
+const LATE_STAGE_BUDGET: Duration = Duration::from_secs(30);
 const MAX_FAILURE_LINES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +99,13 @@ fn run() -> i32 {
         wait_for_boot();
     }
 
-    let dump = match resetprop::dump() {
+    let deadline = Instant::now()
+        + match args.stage {
+            Stage::Early => EARLY_STAGE_BUDGET,
+            Stage::Late => LATE_STAGE_BUDGET,
+        };
+
+    let dump = match resetprop::dump(Some(deadline)) {
         Ok(dump) => dump,
         Err(error) => {
             log(
@@ -150,7 +160,7 @@ fn run() -> i32 {
         return 1;
     }
 
-    let outcome = plan.execute(&tool, args.verbose);
+    let outcome = plan.execute(&tool, args.verbose, Some(deadline));
     if let Some(reason) = &outcome.tool_unavailable {
         log(
             Level::Error,
@@ -164,9 +174,42 @@ fn run() -> i32 {
         return 1;
     }
 
-    let mismatches = verify(&plan);
-
     let uptime = log::uptime_secs().map_or_else(|| "?".to_string(), |value| format!("{value}s"));
+    if let Some(reason) = &outcome.aborted {
+        // 触发全局时限或连续超时熔断时跳过回读 dump，避免继续阻塞开机。
+        // Skip readback dump after deadline/circuit-breaker abort so boot is not delayed further.
+        let summary = format!(
+            "stage={} source={} entries={} applied={} skipped={} missing={} failed={} removed={} absent={} aborted=1 up={uptime}",
+            args.stage.label(),
+            dump.source,
+            dump.entries.len(),
+            outcome.applied,
+            outcome.skipped,
+            outcome.missing,
+            outcome.failed,
+            outcome.removed,
+            outcome.absent,
+        );
+        write_state(&state_path, &summary, std::slice::from_ref(reason));
+        log(
+            Level::Warn,
+            format!(
+                "弱隐 BL 提前中止 [Weak BL hiding aborted]: {reason}（阶段 {}：写入 {}、跳过 {}、删除 {}、失败 {}，开机 {uptime}）",
+                args.stage.label(),
+                outcome.applied,
+                outcome.skipped,
+                outcome.removed,
+                outcome.failed,
+            ),
+        );
+        for failure in outcome.failures.iter().take(MAX_FAILURE_LINES) {
+            log(Level::Warn, failure);
+        }
+        return if args.strict { 1 } else { 0 };
+    }
+
+    let mismatches = verify(&plan, Some(deadline));
+
     // hide-state 保留完整 k=v 供 --status 与机器排查；INFO 日志输出面向用户的简洁人话摘要。
     // Keep full k=v metrics in hide-state for --status; emit human-readable counts in INFO logs.
     let summary = format!(
@@ -253,8 +296,8 @@ fn run() -> i32 {
 
 /// 回读校验：检查本轮写过的属性（含值不符与属性消失）以及应删除的属性是否仍残留。
 /// Readback check: verifies written properties (mismatch or vanished) and ensures deleted properties are gone.
-fn verify(plan: &props::Plan) -> Vec<String> {
-    let Ok(after) = resetprop::dump() else {
+fn verify(plan: &props::Plan, deadline: Option<Instant>) -> Vec<String> {
+    let Ok(after) = resetprop::dump(deadline) else {
         return vec!["写入后无法回读 [cannot re-read properties after writing]".to_owned()];
     };
     verify_against(plan, &after.entries)
@@ -554,7 +597,7 @@ mod tests {
             absent_deletes: 0,
             warnings: Vec::new(),
         };
-        let outcome = plan.execute(Path::new("teeforge-missing-resetprop"), false);
+        let outcome = plan.execute(Path::new("teeforge-missing-resetprop"), false, None);
         assert!(outcome.tool_unavailable.is_some());
         // 首条就因工具不可用中止，不会重复失败全部条目。
         assert_eq!(outcome.failed, 1);

@@ -13,32 +13,35 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_DOWNLOAD: usize = 2 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// 单次 URL 下载跨工具回退的总时间上限，避免断网/黑洞环境级联超时。
+/// Total per-URL budget across tool fallbacks to prevent cascading blackhole timeouts.
+const TOTAL_DOWNLOAD_BUDGET: Duration = Duration::from_secs(25);
 
 #[derive(Debug)]
 enum DownloadError {
     /// 服务端明确返回 HTTP 404（当月槽位尚未发布）：不换工具，仅回退上月。
     NotFound(TfError),
-    /// 本地不存在该下载工具：立即跳过尝试下一个工具。
-    ToolMissing(TfError),
-    /// 网络不可达 / 超时 / 非 404 错误：不跨月盲目级联重试。
+    /// 本地不存在该下载工具或工具本身不兼容（缺库/不支持参数/缺少 HTTPS 能力）：尝试下一个工具。
+    ToolUnavailable(TfError),
+    /// 网络不可达 / 超时 / 非 404 HTTP 错误：快速失败，不换工具也不跨月级联重试。
     Transport(TfError),
 }
 
 impl DownloadError {
     fn into_error(self) -> TfError {
         match self {
-            Self::NotFound(e) | Self::ToolMissing(e) | Self::Transport(e) => e,
+            Self::NotFound(e) | Self::ToolUnavailable(e) | Self::Transport(e) => e,
         }
     }
 
     #[cfg(test)]
     fn as_error(&self) -> &TfError {
         match self {
-            Self::NotFound(e) | Self::ToolMissing(e) | Self::Transport(e) => e,
+            Self::NotFound(e) | Self::ToolUnavailable(e) | Self::Transport(e) => e,
         }
     }
 }
@@ -185,16 +188,43 @@ fn stderr_indicates_404(stderr: &str) -> bool {
         || lower.contains("returned error: 404")
 }
 
-fn try_download_curl(url: &str) -> std::result::Result<Vec<u8>, DownloadError> {
+fn stderr_indicates_tool_unavailable(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "cannot link executable",
+        "cannot locate symbol",
+        "library not found",
+        "unknown option",
+        "unrecognized option",
+        "invalid option",
+        "illegal option",
+        "not implemented",
+        "protocol \"https\" not supported",
+        "https not supported",
+        "ssl_client",
+        "no ssl",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn try_download_curl(url: &str, timeout: Duration) -> std::result::Result<Vec<u8>, DownloadError> {
     let mut command = Command::new("curl");
     let max_size = MAX_DOWNLOAD.to_string();
+    let max_time_secs = timeout
+        .as_secs()
+        .saturating_sub(1)
+        .clamp(1, DOWNLOAD_TIMEOUT.as_secs());
+    let connect_timeout_secs = max_time_secs.min(10);
+    let max_time = max_time_secs.to_string();
+    let connect_timeout = connect_timeout_secs.to_string();
     command
         .args([
             "-sSL",
             "--connect-timeout",
-            "10",
+            &connect_timeout,
             "--max-time",
-            "20",
+            &max_time,
             "--max-filesize",
             &max_size,
             "-w",
@@ -204,13 +234,13 @@ fn try_download_curl(url: &str) -> std::result::Result<Vec<u8>, DownloadError> {
     let output = process::run_bounded(
         command,
         "curl",
-        DOWNLOAD_TIMEOUT + Duration::from_secs(5),
+        timeout,
         MAX_DOWNLOAD + 16,
         "下载 Keybox [Download keybox]",
     )
     .map_err(|error| {
         if error.to_string().contains("无法启动 curl") {
-            DownloadError::ToolMissing(error)
+            DownloadError::ToolUnavailable(error)
         } else {
             DownloadError::Transport(error)
         }
@@ -223,9 +253,15 @@ fn try_download_curl(url: &str) -> std::result::Result<Vec<u8>, DownloadError> {
         } else {
             format!(": {stderr}")
         };
-        return Err(DownloadError::Transport(TfError::new(format!(
+        let err = TfError::new(format!(
             "curl 退出码 {code} [curl exit code {code}]{detail}"
-        ))));
+        ));
+        // 仅在工具本身缺失、缺库、不支持协议/选项或缺少 CA 路径时回退下一工具；
+        // 网络/DNS/连接超时（如 exit 6/7/28）直接按 Transport 快速失败。
+        if matches!(code, 1 | 2 | 77 | 126 | 127) || stderr_indicates_tool_unavailable(&stderr) {
+            return Err(DownloadError::ToolUnavailable(err));
+        }
+        return Err(DownloadError::Transport(err));
     }
     // 解析末尾 `\n<http_code>` 行，精确区分 404 与其他 HTTP 状态。
     // Parse trailing `\n<http_code>` line to separate HTTP 404 from transport failures.
@@ -273,14 +309,6 @@ fn try_download_curl(url: &str) -> std::result::Result<Vec<u8>, DownloadError> {
     Ok(body.to_vec())
 }
 
-fn try_download(
-    program: &Path,
-    args: &[&str],
-    url: &str,
-) -> std::result::Result<Vec<u8>, DownloadError> {
-    try_download_bounded(program, args, url, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD)
-}
-
 fn try_download_bounded(
     program: &Path,
     args: &[&str],
@@ -300,7 +328,7 @@ fn try_download_bounded(
     )
     .map_err(|error| {
         if error.to_string().contains("无法启动") {
-            DownloadError::ToolMissing(error)
+            DownloadError::ToolUnavailable(error)
         } else {
             DownloadError::Transport(error)
         }
@@ -320,9 +348,13 @@ fn try_download_bounded(
         } else {
             format!(": {stderr}")
         };
-        return Err(DownloadError::Transport(TfError::new(format!(
+        let err = TfError::new(format!(
             "下载工具退出码 {code} [Downloader exit code {code}]{detail}"
-        ))));
+        ));
+        if matches!(code, 126 | 127) || stderr_indicates_tool_unavailable(&stderr) {
+            return Err(DownloadError::ToolUnavailable(err));
+        }
+        return Err(DownloadError::Transport(err));
     }
     if output.stdout.is_empty() {
         return Err(DownloadError::Transport(TfError::new(
@@ -332,33 +364,66 @@ fn try_download_bounded(
     Ok(output.stdout)
 }
 
+enum ToolKind {
+    Curl,
+    Wget,
+    BusyboxWget(PathBuf),
+}
+
 fn download(url: &str) -> std::result::Result<Vec<u8>, DownloadError> {
-    // 优先 curl 以拿到精确 HTTP 状态码；随后回退 wget 与管理器内置 busybox wget。
-    // Prefer curl for exact HTTP status detection, then fall back to wget / manager busybox wget.
-    let mut tools: Vec<(PathBuf, Vec<&str>, &str)> = vec![
-        ("curl".into(), vec![], "curl"),
-        ("wget".into(), vec!["-nv", "-T", "20", "-O", "-"], "wget"),
-    ];
+    // 优先 curl 以拿到精确 HTTP 状态码；随后仅在工具不可用时回退 wget 与管理器内置 busybox wget。
+    // Prefer curl for exact HTTP status detection; fall back to wget/busybox only when the tool itself is unavailable.
+    let mut tools: Vec<(ToolKind, &str)> = vec![(ToolKind::Curl, "curl"), (ToolKind::Wget, "wget")];
     for (busybox, label) in process::manager_busybox_paths() {
-        tools.push((busybox, vec!["wget", "-q", "-T", "20", "-O", "-"], label));
+        tools.push((ToolKind::BusyboxWget(busybox), label));
     }
-    download_with(tools, |program, args| {
-        if program == Path::new("curl") && args.is_empty() {
-            try_download_curl(url)
-        } else {
-            try_download(program, args, url)
+    download_with_budget(tools, TOTAL_DOWNLOAD_BUDGET, |kind, step_timeout| {
+        let secs = step_timeout
+            .as_secs()
+            .saturating_sub(1)
+            .clamp(1, DOWNLOAD_TIMEOUT.as_secs())
+            .to_string();
+        match kind {
+            ToolKind::Curl => try_download_curl(url, step_timeout),
+            ToolKind::Wget => try_download_bounded(
+                Path::new("wget"),
+                &["-nv", "-T", &secs, "-O", "-"],
+                url,
+                step_timeout,
+                MAX_DOWNLOAD,
+            ),
+            ToolKind::BusyboxWget(busybox) => try_download_bounded(
+                busybox,
+                &["wget", "-q", "-T", &secs, "-O", "-"],
+                url,
+                step_timeout,
+                MAX_DOWNLOAD,
+            ),
         }
     })
 }
 
-fn download_with(
-    tools: Vec<(PathBuf, Vec<&str>, &str)>,
-    mut attempt: impl FnMut(&Path, &[&str]) -> std::result::Result<Vec<u8>, DownloadError>,
+fn download_with_budget<T>(
+    tools: Vec<(T, &str)>,
+    budget: Duration,
+    mut attempt: impl FnMut(&T, Duration) -> std::result::Result<Vec<u8>, DownloadError>,
 ) -> std::result::Result<Vec<u8>, DownloadError> {
+    let deadline = Instant::now() + budget;
     let mut errors = Vec::new();
-    let mut saw_transport = false;
-    for (program, args, label) in tools {
-        match attempt(&program, &args) {
+    for (tool, label) in tools {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            errors.push(format!(
+                "超过下载总时限（{}s）[download budget exceeded]",
+                budget.as_secs()
+            ));
+            return Err(DownloadError::Transport(TfError::new(format!(
+                "下载超时中止 [Download aborted by budget]: {}",
+                errors.join("; ")
+            ))));
+        }
+        let step_timeout = DOWNLOAD_TIMEOUT.min(remaining);
+        match attempt(&tool, step_timeout) {
             Ok(data) => {
                 logging::log(Level::Debug, format!("下载工具 [Download tool]: {label}"));
                 return Ok(data);
@@ -366,28 +431,26 @@ fn download_with(
             // HTTP 404 表示该 URL 资源本身不存在，无需换其他工具重复请求同一 URL。
             // HTTP 404 means the resource is absent; stop immediately without trying other tools.
             Err(error @ DownloadError::NotFound(_)) => return Err(error),
-            Err(DownloadError::ToolMissing(error)) => {
+            // 网络/超时/非 404 HTTP 错误立即快速失败，避免在断网黑洞下逐工具串行重复超时。
+            // Fail fast on network/timeout/non-404 errors instead of cascading timeouts across tools.
+            Err(DownloadError::Transport(error)) => {
+                return Err(DownloadError::Transport(TfError::new(format!(
+                    "{label}: {error}"
+                ))));
+            }
+            Err(DownloadError::ToolUnavailable(error)) => {
                 logging::log(
                     Level::Debug,
-                    format!("跳过不可用工具 [skip missing tool] {label}: {error}"),
+                    format!("跳过不可用工具 [skip unavailable tool] {label}: {error}"),
                 );
-                errors.push(format!("{label}: {error}"));
-            }
-            Err(DownloadError::Transport(error)) => {
-                saw_transport = true;
                 errors.push(format!("{label}: {error}"));
             }
         }
     }
-    let combined = TfError::new(format!(
-        "所有下载工具均失败 [All download tools failed]: {}",
+    Err(DownloadError::ToolUnavailable(TfError::new(format!(
+        "所有下载工具均不可用 [All download tools unavailable]: {}",
         errors.join("; ")
-    ));
-    if saw_transport {
-        Err(DownloadError::Transport(combined))
-    } else {
-        Err(DownloadError::ToolMissing(combined))
-    }
+    ))))
 }
 
 fn decode_hex(data: &[u8]) -> Result<Vec<u8>> {
@@ -635,7 +698,15 @@ pub(crate) struct InstallReport {
 }
 
 pub(crate) fn fetch(config: &Config, force: bool, save: Option<&Path>) -> Result<InstallReport> {
-    let _guard = lock::acquire(&config.lock_path(), lock::DEFAULT_TIMEOUT)?;
+    fetch_with(config, force, save, remote_keybox)
+}
+
+fn fetch_with(
+    config: &Config,
+    force: bool,
+    save: Option<&Path>,
+    fetch_remote: impl FnOnce(u8, bool) -> Result<Vec<u8>>,
+) -> Result<InstallReport> {
     let source_desc = match config.keybox_source {
         KeyboxSource::Remote => format!(
             "远程池槽位 {} [remote slot {}]",
@@ -647,9 +718,21 @@ pub(crate) fn fetch(config: &Config, force: bool, save: Option<&Path>) -> Result
         Level::Info,
         format!("开始同步 Keybox（来源：{source_desc}）[Starting keybox sync]..."),
     );
-    let decoded = match config.keybox_source {
-        KeyboxSource::Remote => remote_keybox(config.keybox_remote_slot, force)?,
-        KeyboxSource::Rkp => rkp_keybox(config)?,
+    // 远程下载与解密在锁外执行，避免弱网长时间占锁导致并发目标/配置更新 lock_timeout；
+    // 本机 RKP 读取与落盘均在锁内串行化，避免与 RKP 签发/删除并发互踩。
+    // Download & decrypt outside the lock so slow networks never stall concurrent local writes;
+    // hold the lock around local RKP read and all disk commits.
+    let (decoded, _guard) = match config.keybox_source {
+        KeyboxSource::Remote => {
+            let decoded = fetch_remote(config.keybox_remote_slot, force)?;
+            let guard = lock::acquire(&config.lock_path(), lock::DEFAULT_TIMEOUT)?;
+            (decoded, guard)
+        }
+        KeyboxSource::Rkp => {
+            let guard = lock::acquire(&config.lock_path(), lock::DEFAULT_TIMEOUT)?;
+            let decoded = rkp_keybox(config)?;
+            (decoded, guard)
+        }
     };
     // `decrypt` 与 `rkp_keybox` 均已完成完整格式校验，这里跳过重复校验。
     // Both `decrypt` and `rkp_keybox` already validated the payload; skip redundant re-validation.
@@ -940,19 +1023,26 @@ mod tests {
     }
 
     #[test]
-    fn downloader_stops_on_404_without_trying_remaining_tools() {
-        let tools = vec![
-            (PathBuf::from("first"), vec!["-q"], "first"),
-            (PathBuf::from("second"), vec!["-q"], "second"),
-        ];
+    fn downloader_stops_on_404_and_transport_error_without_trying_remaining_tools() {
+        let tools = vec![("first", "first"), ("second", "second")];
         let mut attempts = 0;
-        let err = download_with(tools, |_, _| {
+        let err = download_with_budget(tools, Duration::from_secs(5), |_, _| {
             attempts += 1;
             Err(DownloadError::NotFound(TfError::new("404")))
         })
         .expect_err("404 must short-circuit tool fallback");
         assert_eq!(attempts, 1);
         assert!(matches!(err, DownloadError::NotFound(_)));
+
+        let tools = vec![("first", "first"), ("second", "second")];
+        let mut transport_attempts = 0;
+        let err = download_with_budget(tools, Duration::from_secs(5), |_, _| {
+            transport_attempts += 1;
+            Err(DownloadError::Transport(TfError::new("timed out")))
+        })
+        .expect_err("transport error must fail fast without cascading tools");
+        assert_eq!(transport_attempts, 1);
+        assert!(matches!(err, DownloadError::Transport(_)));
     }
 
     #[test]
@@ -1174,16 +1264,13 @@ mod tests {
     }
 
     #[test]
-    fn downloader_falls_back_after_a_failed_tool() {
-        let tools = vec![
-            (PathBuf::from("first"), vec!["-q"], "first"),
-            (PathBuf::from("second"), vec!["-q"], "second"),
-        ];
+    fn downloader_falls_back_on_unavailable_tool_and_respects_total_budget() {
+        let tools = vec![("first", "first"), ("second", "second")];
         let mut attempts = 0;
-        let result = download_with(tools, |program, _| {
+        let result = download_with_budget(tools, Duration::from_secs(5), |name, _| {
             attempts += 1;
-            if program == Path::new("first") {
-                Err(DownloadError::Transport(TfError::new("mock failure")))
+            if *name == "first" {
+                Err(DownloadError::ToolUnavailable(TfError::new("missing")))
             } else {
                 Ok(b"payload".to_vec())
             }
@@ -1191,6 +1278,48 @@ mod tests {
         .expect("second downloader succeeds");
         assert_eq!(attempts, 2);
         assert_eq!(result, b"payload");
+
+        let tools = vec![("first", "first"), ("second", "second")];
+        let mut budget_attempts = 0;
+        let err = download_with_budget(tools, Duration::from_millis(30), |_, _| {
+            budget_attempts += 1;
+            std::thread::sleep(Duration::from_millis(40));
+            Err(DownloadError::ToolUnavailable(TfError::new("slow tool")))
+        })
+        .expect_err("expired budget must stop before next tool");
+        assert_eq!(budget_attempts, 1);
+        assert!(matches!(err, DownloadError::Transport(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_fetch_downloads_outside_lock_and_acquires_lock_only_for_install() {
+        let dir = directory("lock-outside-download");
+        let target = dir.join("backend");
+        fs::create_dir_all(&target).unwrap();
+        let config = Config {
+            target_txt: target.join("target.txt"),
+            keybox_dir: dir.join("keybox"),
+            teesim_config: dir.join("missing"),
+            keybox_source: KeyboxSource::Remote,
+            ..Config::default()
+        };
+        let lock_path = config.lock_path();
+        let mut lock_was_free_during_download = false;
+
+        let report = fetch_with(&config, false, None, |_, _| {
+            // 模拟并发进程在下载期间获取跨进程锁：锁必须空闲。
+            let concurrent = lock::acquire(&lock_path, Duration::from_millis(100));
+            lock_was_free_during_download = concurrent.is_ok();
+            drop(concurrent);
+            Ok(VALID.to_vec())
+        })
+        .expect("remote fetch and install succeeds");
+
+        assert!(lock_was_free_during_download);
+        assert_eq!(report.targets.len(), 2);
+        assert_eq!(fs::read(target.join("keybox.xml")).unwrap(), VALID);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -4,9 +4,9 @@
 # 早期弱隐 [Early weak bootloader hiding]
 #
 # 在 zygote 启动前覆盖属性，供开机早期读取属性的检测使用。
-# 本阶段串行阻塞开机，二进制内部不做任何等待，只做一次属性写入。
+# 本阶段串行阻塞开机，二进制内部不做任何等待且受全局时限与连续超时熔断保护，只做一次属性写入。
 # Overrides properties before zygote starts so early readers see the spoofed values.
-# This stage blocks boot, so the binary never waits; it writes once.
+# This stage blocks boot, so the binary enforces a global deadline and timeout circuit breaker.
 
 MODDIR=${0%/*}
 CONFIG="/data/adb/teeforge/config.conf"

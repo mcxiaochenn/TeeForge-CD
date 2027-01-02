@@ -167,6 +167,10 @@ if [ ! -f "$CONFIG_FILE" ]; then
 # 1: 开启 On（日志写入文件 Logs written to file）
 debug=$MODULE_DEBUG
 
+# RKP TA 调用变体（默认 auto；可填 --rkp-probe 探测到的变体名）
+# RKP TA call variant (auto by default, or a variant name from --rkp-probe)
+rkp_ta_variant=auto
+
 # 弱隐 BL 开关 Weak BL Hiding Switches
 # 由 runtime/teeforge-hide 读取；主程序不再处理这些键。
 # Read by runtime/teeforge-hide; the main binary no longer consumes these keys.
@@ -183,6 +187,9 @@ blhide_developer=1
 blhide_selinux=1
 blhide_virtual=1
 blhide_delete=1
+# 在 userdebug/test-keys 指纹设备上是否强制改写 ro.*.build.type/tags（默认 0 以避免跨属性矛盾）
+# Force rewriting ro.*.build.type/tags on userdebug/test-keys fingerprints (default 0)
+blhide_force_build=0
 EOF
     if [ "$MODULE_DEBUG" = "1" ]; then
         DEBUG_ZH="开启"

@@ -56,11 +56,11 @@ styles/tailwind.css   Tailwind 入口与全局基样式
 | `config` | 默认值、系统/用户配置优先级、严格键值更新（不回退 CWD）与锁路径派生 |
 | `backend` | 静态后端注册表（`backend/{mod,tricky,teesim,omk}.rs`）、`BackendStatus` 状态机与正交 `WritePolicy`/`BackupPolicy` |
 | `target` | 调用 `cmd package list packages -f -U --user 0`，筛选用户应用/UID，通过 `backend::all()` 策略化事务提交并输出逐后端明细 |
-| `keybox` | 按 `keybox_source` 取远程池（区分 HTTP 404 回退与传输快速失败）或本机 RKP 产物，经 `backend::all()` 按 `cache`/`backend` 角色多目标回滚写入 |
-| `rkp` | 设备端 RKP：前置检查、CSR_V2 帧、TA 隔离子进程（支持变体选择与 `zero-buffer` 自动回退）、带重试与错误体保留的服务交互、证书链与有效期解析落盘、产物管理；非 arm64 Android 裁剪 `p256`/`ciborium` 与签发实现 |
+| `keybox` | 按 `keybox_source` 取远程池（区分 HTTP 404 回退、工具不可用回退与传输快速失败，总时限收口；锁外下载、锁内落盘）或本机 RKP 产物，经 `backend::all()` 按 `cache`/`backend` 角色多目标回滚写入 |
+| `rkp` | 设备端 RKP：前置检查、CSR_V2 帧、TA 隔离子进程（支持变体选择与 `zero-buffer` 自动回退）、带总时限与传输快速失败的服务交互（锁外签发、锁内落盘）、证书链与有效期解析落盘、产物管理；非 arm64 Android 裁剪 `p256`/`ciborium` 与签发实现 |
 | `info` | `--bootstrap` 单次采集（getprop 全量、零 fork 内核/SELinux、模块版本、后端概况、能力位） |
 | `rootdetect` | 统一的 Root 管理器元数据表（环境变量、目录与内置 busybox 路径）与单次原子保存 |
-| `lock` | 基于 `/data/adb/teeforge/.lock` 的跨进程 POSIX `flock` 互斥锁，串行化所有写操作 |
+| `lock` | 基于 `/data/adb/teeforge/.lock`（`O_NOFOLLOW`）的跨进程 POSIX `flock` 互斥锁，仅串行化本地落盘写操作 |
 | `volume` | 动态扫描 input event，封装设备输入 unsafe 适配（`OwnedFd` + `O_CLOEXEC` + `EINTR`/断连处理） |
 | `atomic_file` | 同目录临时文件、显式权限（`0644`/`0600`）、策略分发写入、原子替换及父目录 `fsync`；保留元数据路径采用 `O_NOFOLLOW` 单 fd 读取 UID/GID、mode 和 Android SELinux 标签 |
 | `logging` | 分级日志（stderr 输出 `[HH:MM:SS]`、文件日志 `teeforge_YYYY-MM-DD.log` 含完整日期并带 `O_NOFOLLOW`）和最近 15 份清理 |
@@ -144,7 +144,7 @@ keybox_source=rkp
 - TA 状态码走 `explain` 映射（AOSP `ErrorCode.aidl`）；未收录的码保留原始数值。
 - `--rkp-probe` 是诊断入口：取一次 challenge 后，把缓冲区初始化（哨兵 / 全 0 / 容量）、`security_level`（1 / 0）、请求封装（裸 / 长度前缀）、厂商对象大小（0x40 / 0x80 / 0x100）拆成 8 个变体，**每个变体一个子进程**（单变体 10 秒超时），因此某个变体触发崩溃只丢失该组。探测到的可用变体可通过 `--rkp-variant <name>` 或 `config.conf` 中的 `rkp_ta_variant` 用于 `--rkp-issue`；默认 `auto` 模式在 `baseline` 出现 `frame/abi`（空响应）时自动尝试 `zero-buffer` 回退。
 - 证书链解析提取叶子 `not_before` 与全链最早 `not_after` 写入 `meta.json`（并对旧产物兼容回读 `cert-chain.pem`），`--rkp-status`、`--rkp-artifacts` 与 WebUI 展示证书有效期与过期状态；RKP 产物仅含 ECDSA 证明密钥。
-- RKP HTTP 传输支持瞬态错误（429/5xx/传输中断）退避重试，保留服务端非 2xx 响应体摘要至 `raw.body`，并解析 `wget`/`busybox wget` stderr 中的 HTTP 444 等状态码。
+- RKP HTTP 传输支持单请求总时限（35 秒），仅对瞬态服务端错误（429/5xx）与可重试瞬态传输中断退避重试，超时/断网/DNS 失败立即快速失败并不跨工具级联；保留服务端非 2xx 响应体摘要至 `raw.body`，并解析 `wget`/`busybox wget` stderr 中的 HTTP 444 等状态码。联网与 TA 签发均在锁外执行，仅产物落盘时持有跨进程锁。
 - 非 arm64 Android 目标通过 `Cargo.toml` 条件依赖裁剪 `p256`、`ciborium` 及签发实现，仅保留只读诊断与产物管理，其余 ABI 的 `--rkp-status` 直接给出 `arch` 阻断项。
 
 上游来源：Duck-ToolBox `fb6b1e427f2773ac6139d2eba27068fbdfd089de`，MIT，见 `module/licenses/duck-toolbox.txt`。
@@ -169,8 +169,8 @@ PendingUpdate 保存渲染使用的原始字节。OMK 替换前检查原始内�
 
 弱隐由独立二进制 `crates/teeforge-hide` 执行；主程序不再包含该逻辑，也不再提供 `--hide-bl`。
 
-- 两阶段：`post-fs-data.sh` 在 zygote 启动前执行 `--stage early`；`service.sh` 在 `sys.boot_completed=1` 后**第一时间**执行 `--stage late` 二次加固（先于 `--update-desc` 与 `--generate`，无额外 `sleep` 窗口），防止厂商脚本在启动后期写回。早期阶段串行阻塞开机，所有外部命令（`getprop`/`resetprop`）均带超时保护。
-- 优先一次 `getprop` 全量 dump 建立基线（支持跨行属性值），仅在 `getprop` 失败或为空时回退 `resetprop`（同时兼容 `[k]: [v]` 与 `k=v` 格式）；空 dump 视为错误。之后逐条比较，值相同直接跳过，并缓存设备 `resetprop -n` 能力避免翻倍 fork；对 `persist.*` 绝不回退为不带 `-n` 调用以免持久化写盘触发 `init` 规则。
+- 两阶段：`post-fs-data.sh` 在 zygote 启动前执行 `--stage early`；`service.sh` 在 `sys.boot_completed=1` 后**第一时间**执行 `--stage late` 二次加固（先于 `--update-desc` 与 `--generate`，无额外 `sleep` 窗口），防止厂商脚本在启动后期写回。早期阶段串行阻塞开机，所有外部命令（`getprop`/`resetprop`）均带单步超时、阶段全局时限（early 15 秒 / late 30 秒）与连续超时熔断（连续 2 次超时即提前中止并跳过回读），日志时间戳与主程序统一使用本地时区。
+- 优先一次 `getprop` 全量 dump 建立基线（支持跨行属性值），仅在 `getprop` 失败或为空时回退 `resetprop`（同时兼容 `[k]: [v]` 与 `k=v` 格式）；空 dump 视为错误。之后逐条比较，值相同直接跳过，并仅在 `resetprop -n` 明确返回 usage/unknown-option 错误时缓存不支持 `-n`（单属性 SELinux 拒绝或超时不污染缓存）；对 `persist.*` 绝不回退为不带 `-n` 调用以免持久化写盘触发 `init` 规则。
 - 只改已存在的属性，不凭空创建（涵盖通用 Boot/AVB/Vendor 及小米/一加/Oplus/Realme/三星等常见属性）。不强改 `ro.oem_unlock_supported`（零售锁机出厂即为 `1`）与 `ro.crypto.state`（避免破坏 DFE ROM）。
 - 删除前先在全量快照里确认存在，不存在记为 `absent`；仅删除瞬态启动错误属性（`ro.boot.verifiedbooterror`/`ro.boot.verifyerrorpart`），不删除 `build.prop` 中的 `ro.build.selinux` 以免留下属性 trie 删除痕迹。
 - recovery 相关属性只在当前值为 `recovery` 时改为 `unknown`，正常开机不得留下 `unknown`。
@@ -193,7 +193,7 @@ ZIP 的 `runtime/` 内置四个 ABI，每个目录包含 `teeforge` 与 `teeforg
 
 ## 安全边界
 
-- `.sha256` 用于发现损坏或不完整，不等同于签名，也不能阻止重新制作 ZIP；`verify.sh` 拒绝绝对路径和 `..` 穿越条目。稳定版 `release.json` 的 `zipUrl` 直接指向不可变 GitHub Release 资产并附带 `sha256` 与 Release 侧 `SHA256SUMS`。
+- `.sha256` 用于发现损坏或不完整，不等同于签名，也不能阻止重新制作 ZIP；`verify.sh` 拒绝绝对路径和 `..` 穿越条目。`updateJson`（`release.json` / `dev.json`）托管于自建 CDN（`page` 分支）以兼顾访问可达性；Magisk / KernelSU / APatch 管理器**不会**自动校验 `updateJson` 中的 `sha256` 字段，且若 CDN 或 `page` 分支被篡改，`updateJson` 中的 `zipUrl` 本身亦可被改写，因此其中的 `sha256` 与 `SHA256SUMS` 仅用于**人工核验**（不构成防 CDN 篡改保证），强核验场景应直接从 GitHub Release 下载并核验 `SHA256SUMS`。
 - 模块分发包随包附带根目录 GPL-3.0-or-later `LICENSE` 文件。
 - 下载内容必须检查真实工具退出码、大小和格式，不能只检查非空。
 - Keybox 内嵌私钥，本地副本与目标文件统一按 `0600` 写入（含备份与回滚路径）。

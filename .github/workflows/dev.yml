@@ -171,7 +171,8 @@ jobs:
           cp /tmp/CHANGELOG.md files/dev/CHANGELOG.md
           ZIP_SHA256=$(sha256sum files/dev/teeforge_cd-dev.zip | awk '{print $1}')
 
-          # 生成 dev.json（供 KernelSU / Magisk / APatch 管理器内置更新使用，附带 sha256 供核验）
+          # 生成 dev.json（供 KernelSU / Magisk / APatch 管理器内置更新使用；
+          # 管理器不会自动校验 sha256 字段，该字段仅用于人工对照 SHA256SUMS 核验）
           cat > files/dev/update/dev.json << EOF
           {
             "versionCode": $VERSION_CODE,

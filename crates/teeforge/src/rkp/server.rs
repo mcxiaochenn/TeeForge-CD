@@ -15,15 +15,37 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ciborium::value::Value;
 use serde_json::json;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_RESPONSE: usize = 1024 * 1024;
 const MAX_CHALLENGE_LEN: usize = 64;
-const HTTP_TIMEOUT_SECS: u64 = 30;
+const HTTP_TIMEOUT_SECS: u64 = 20;
+/// 单次 RKP HTTP 请求（含工具探测与瞬态重试）的总时间上限。
+/// Total per-request time budget across tool fallback and transient retries.
+const TOTAL_POST_BUDGET: Duration = Duration::from_secs(35);
+const MIN_RETRY_BUDGET: Duration = Duration::from_secs(3);
 const MAX_ERROR_BODY_BYTES: usize = 512;
 const RETRY_DELAYS_MS: &[u64] = &[500, 1500];
+
+#[derive(Debug)]
+enum PostError {
+    /// 服务端明确返回 HTTP 响应错误（如 444/4xx/5xx）：不换工具，交由外层按状态码决定是否重试。
+    Server(TfError),
+    /// 本地不存在该工具或工具本身不可用（无法启动、缺库、不支持参数/HTTPS）：尝试下一个工具。
+    ToolUnavailable(TfError),
+    /// 网络/超时/连接失败：快速失败不换工具；仅非超时/非断网的瞬态错误在余量充足时重试。
+    Transport { error: TfError, retryable: bool },
+}
+
+impl PostError {
+    fn into_error(self) -> TfError {
+        match self {
+            Self::Server(e) | Self::ToolUnavailable(e) | Self::Transport { error: e, .. } => e,
+        }
+    }
+}
 
 fn server_fail(code: impl Into<String>, message: impl Into<String>) -> TfError {
     TfError::staged(
@@ -112,8 +134,9 @@ fn post(url: &str, body: &[u8], tmp_root: &Path) -> Result<Vec<u8>> {
         let request = directory.join("request.bin");
         let response = directory.join("response.bin");
         write_private(&request, body)?;
-        post_with_retry(
-            || post_with_tools(url, &request, &response),
+        post_with_retry_budget(
+            TOTAL_POST_BUDGET,
+            |remaining| post_with_tools(url, &request, &response, remaining),
             std::thread::sleep,
         )
     })();
@@ -121,70 +144,134 @@ fn post(url: &str, body: &[u8], tmp_root: &Path) -> Result<Vec<u8>> {
     result
 }
 
-fn is_retryable(error: &TfError) -> bool {
-    matches!(
-        (error.stage(), error.code()),
-        (
-            Some("server"),
+fn is_retryable_post(error: &PostError) -> bool {
+    match error {
+        PostError::Server(err) => matches!(
+            err.code(),
             Some("http_429" | "http_500" | "http_502" | "http_503" | "http_504")
-        ) | (
-            Some("transport"),
-            Some("all_transports_failed" | "exec_failed" | "exit_nonzero")
-        )
-    )
+        ),
+        PostError::Transport { retryable, .. } => *retryable,
+        PostError::ToolUnavailable(_) => false,
+    }
 }
 
-fn post_with_retry(
-    mut attempt: impl FnMut() -> Result<Vec<u8>>,
+fn post_with_retry_budget(
+    budget: Duration,
+    mut attempt: impl FnMut(Duration) -> std::result::Result<Vec<u8>, PostError>,
     mut sleep: impl FnMut(Duration),
 ) -> Result<Vec<u8>> {
-    let mut last_error = match attempt() {
+    let deadline = Instant::now() + budget;
+    let initial = deadline.saturating_duration_since(Instant::now());
+    let mut last_error = match attempt(initial) {
         Ok(bytes) => return Ok(bytes),
         Err(error) => error,
     };
     for (index, delay_ms) in RETRY_DELAYS_MS.iter().enumerate() {
-        if !is_retryable(&last_error) {
-            return Err(last_error);
+        if !is_retryable_post(&last_error) {
+            return Err(last_error.into_error());
         }
+        let delay = Duration::from_millis(*delay_ms);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining <= delay + MIN_RETRY_BUDGET {
+            return Err(last_error.into_error());
+        }
+        let preview = match &last_error {
+            PostError::Server(e)
+            | PostError::ToolUnavailable(e)
+            | PostError::Transport { error: e, .. } => e,
+        };
         logging::log(
             Level::Warn,
             format!(
-                "RKP 请求遇到瞬态错误，{}ms 后重试（{}/{}）[Transient RKP error; retrying in {}ms]: {last_error}",
+                "RKP 请求遇到瞬态错误，{}ms 后重试（{}/{}）[Transient RKP error; retrying in {}ms]: {preview}",
                 delay_ms,
                 index + 1,
                 RETRY_DELAYS_MS.len(),
                 delay_ms
             ),
         );
-        sleep(Duration::from_millis(*delay_ms));
-        match attempt() {
+        sleep(delay);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.into_error());
+        }
+        match attempt(remaining) {
             Ok(bytes) => return Ok(bytes),
             Err(error) => last_error = error,
         }
     }
-    Err(last_error)
+    Err(last_error.into_error())
 }
 
-fn post_with_tools(url: &str, request: &Path, response: &Path) -> Result<Vec<u8>> {
-    let mut attempts: Vec<(&str, Command)> = vec![
-        ("curl", curl_command(url, request, response)),
-        (
-            "wget",
-            wget_command(Path::new("wget"), false, url, request, response),
-        ),
-    ];
+enum TransportTool {
+    Curl,
+    Wget,
+    BusyboxWget(PathBuf),
+}
+
+fn post_with_tools(
+    url: &str,
+    request: &Path,
+    response: &Path,
+    budget: Duration,
+) -> std::result::Result<Vec<u8>, PostError> {
+    let mut tools: Vec<(TransportTool, &str)> =
+        vec![(TransportTool::Curl, "curl"), (TransportTool::Wget, "wget")];
     for (busybox, label) in process::manager_busybox_paths() {
-        attempts.push((label, wget_command(&busybox, true, url, request, response)));
+        tools.push((TransportTool::BusyboxWget(busybox), label));
     }
-    attempts.push((
+    tools.push((
+        TransportTool::BusyboxWget(PathBuf::from("busybox")),
         "busybox wget",
-        wget_command(Path::new("busybox"), true, url, request, response),
     ));
 
-    let mut errors = Vec::new();
-    for (label, command) in attempts {
+    post_with_tools_budget(tools, budget, |tool, label, step_timeout| {
         let _ = fs::remove_file(response);
-        match run_post(command, label, response) {
+        let timeout_secs = step_timeout
+            .as_secs()
+            .saturating_sub(1)
+            .clamp(1, HTTP_TIMEOUT_SECS);
+        let command = match tool {
+            TransportTool::Curl => curl_command(url, request, response, timeout_secs),
+            TransportTool::Wget => wget_command(
+                Path::new("wget"),
+                false,
+                url,
+                request,
+                response,
+                timeout_secs,
+            ),
+            TransportTool::BusyboxWget(busybox) => {
+                wget_command(busybox, true, url, request, response, timeout_secs)
+            }
+        };
+        run_post(command, label, response, step_timeout)
+    })
+}
+
+fn post_with_tools_budget<T>(
+    tools: Vec<(T, &str)>,
+    budget: Duration,
+    mut run_tool: impl FnMut(&T, &str, Duration) -> std::result::Result<Vec<u8>, PostError>,
+) -> std::result::Result<Vec<u8>, PostError> {
+    let deadline = Instant::now() + budget;
+    let mut errors = Vec::new();
+    for (tool, label) in tools {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PostError::Transport {
+                error: transport_fail(
+                    "budget_exceeded",
+                    format!(
+                        "RKP 请求超过总时限（{}s）[RKP request budget exceeded]",
+                        budget.as_secs()
+                    ),
+                ),
+                retryable: false,
+            });
+        }
+        let step_timeout = Duration::from_secs(HTTP_TIMEOUT_SECS + 2).min(remaining);
+        match run_tool(&tool, label, step_timeout) {
             Ok(bytes) => {
                 logging::log(
                     Level::Debug,
@@ -192,30 +279,41 @@ fn post_with_tools(url: &str, request: &Path, response: &Path) -> Result<Vec<u8>
                 );
                 return Ok(bytes);
             }
-            // 服务端已明确返回 HTTP 错误（如 444 未注册 / 4xx / 5xx）时直接透传，不掩盖为传输失败。
-            // Propagate explicit server HTTP errors immediately instead of masking them as transport fallback errors.
-            Err(error) if error.stage() == Some("server") => return Err(error),
-            Err(error) => errors.push(format!("{label}: {error}")),
+            // 服务端明确 HTTP 错误或真实网络/超时失败均立即返回，不再逐工具级联超时。
+            // Return immediately on server errors or real transport failures without cascading across tools.
+            Err(error @ PostError::Server(_)) => return Err(error),
+            Err(error @ PostError::Transport { .. }) => return Err(error),
+            Err(PostError::ToolUnavailable(error)) => {
+                logging::log(
+                    Level::Debug,
+                    format!(
+                        "跳过不可用 RKP 传输工具 [skip unavailable transport] {label}: {error}"
+                    ),
+                );
+                errors.push(format!("{label}: {error}"));
+            }
         }
     }
-    Err(transport_fail(
+    Err(PostError::ToolUnavailable(transport_fail(
         "all_transports_failed",
         format!(
-            "所有传输工具均失败 [all transports failed]: {}",
+            "所有传输工具均不可用 [all transports unavailable]: {}",
             errors.join("; ")
         ),
-    ))
+    )))
 }
 
-fn curl_command(url: &str, request: &Path, response: &Path) -> Command {
+fn curl_command(url: &str, request: &Path, response: &Path, timeout_secs: u64) -> Command {
     let mut command = Command::new("curl");
     let max_size = MAX_RESPONSE.to_string();
+    let max_time = timeout_secs.to_string();
+    let connect_timeout = timeout_secs.min(10).to_string();
     command.args([
         "-sS",
         "--max-time",
-        &HTTP_TIMEOUT_SECS.to_string(),
+        &max_time,
         "--connect-timeout",
-        "10",
+        &connect_timeout,
         "--max-filesize",
         &max_size,
         "--request",
@@ -242,15 +340,17 @@ fn wget_command(
     url: &str,
     request: &Path,
     response: &Path,
+    timeout_secs: u64,
 ) -> Command {
     let mut command = Command::new(program);
+    let timeout_flag = format!("--timeout={timeout_secs}");
     if is_busybox {
         command.arg("wget");
-        command.args(["-q", "--timeout=30", "-O"]);
+        command.args(["-q", &timeout_flag, "-O"]);
     } else {
         // GNU wget 在 -q 下会隐藏 HTTP 状态行；使用 -nv 以便解析 444/4xx/5xx。
         // GNU wget hides HTTP status under -q; use -nv so 444/4xx/5xx can be detected.
-        command.args(["-nv", "--timeout=30", "-O"]);
+        command.args(["-nv", &timeout_flag, "-O"]);
     }
     command
         .arg(response)
@@ -326,22 +426,74 @@ fn http_status_error(status: u16, response: &Path) -> TfError {
     server_fail(format!("http_{status}"), detail).with_raw(raw)
 }
 
-fn run_post(command: Command, label: &str, response: &Path) -> Result<Vec<u8>> {
+fn stderr_indicates_tool_unavailable(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "cannot link executable",
+        "cannot locate symbol",
+        "library not found",
+        "unknown option",
+        "unrecognized option",
+        "invalid option",
+        "illegal option",
+        "not implemented",
+        "protocol \"https\" not supported",
+        "https not supported",
+        "ssl_client",
+        "no ssl",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn stderr_indicates_network_unreachable(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "could not resolve",
+        "bad address",
+        "unable to resolve",
+        "name or service not known",
+        "network is unreachable",
+        "no route to host",
+        "host is unreachable",
+        "connection refused",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn run_post(
+    command: Command,
+    label: &str,
+    response: &Path,
+    timeout: Duration,
+) -> std::result::Result<Vec<u8>, PostError> {
     let program = command.get_program().to_string_lossy().into_owned();
-    let output = process::run_bounded(
-        command,
-        label,
-        Duration::from_secs(HTTP_TIMEOUT_SECS + 10),
-        32,
-        "RKP 请求 [RKP request]",
-    )
-    .map_err(|error| transport_fail("exec_failed", error.to_string()))?;
+    let output = process::run_bounded(command, label, timeout, 32, "RKP 请求 [RKP request]")
+        .map_err(|error| {
+            let text = error.to_string();
+            if text.contains("无法启动") {
+                PostError::ToolUnavailable(transport_fail("tool_missing", text))
+            } else if text.contains("执行超时") {
+                PostError::Transport {
+                    error: transport_fail("timeout", text),
+                    retryable: false,
+                }
+            } else {
+                PostError::Transport {
+                    error: transport_fail("exec_failed", text),
+                    retryable: false,
+                }
+            }
+        })?;
     if !output.status.success() {
         let stderr_text = String::from_utf8_lossy(&output.stderr);
         if label != "curl"
             && let Some(status) = parse_wget_http_status(&stderr_text)
         {
-            return Err(http_status_error(status, response));
+            return Err(PostError::Server(http_status_error(status, response)));
         }
         let code = output.status.code().unwrap_or(128);
         let summary = process::stderr_summary_bounded(&output.stderr, 200);
@@ -350,27 +502,49 @@ fn run_post(command: Command, label: &str, response: &Path) -> Result<Vec<u8>> {
         } else {
             format!(": {summary}")
         };
-        return Err(transport_fail(
-            "exit_nonzero",
-            format!("{program} 退出码 {code} [exit code {code}]{detail}"),
-        ));
+        let message = format!("{program} 退出码 {code} [exit code {code}]{detail}");
+        if matches!(code, 126 | 127)
+            || (label == "curl" && matches!(code, 1 | 2 | 77))
+            || stderr_indicates_tool_unavailable(&stderr_text)
+        {
+            return Err(PostError::ToolUnavailable(transport_fail(
+                "tool_unavailable",
+                message,
+            )));
+        }
+        if (label == "curl" && matches!(code, 6 | 7 | 28 | 60))
+            || stderr_indicates_network_unreachable(&stderr_text)
+        {
+            return Err(PostError::Transport {
+                error: transport_fail("network_failed", message),
+                retryable: false,
+            });
+        }
+        return Err(PostError::Transport {
+            error: transport_fail("exit_nonzero", message),
+            retryable: true,
+        });
     }
     if label == "curl" {
         let text = String::from_utf8_lossy(&output.stdout);
-        let status = text.trim().parse::<u16>().map_err(|_| {
-            transport_fail(
-                "http_status_invalid",
-                format!(
-                    "curl 返回无效 HTTP 状态码 [invalid HTTP status]: {}",
-                    text.trim()
+        let status = text
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| PostError::Transport {
+                error: transport_fail(
+                    "http_status_invalid",
+                    format!(
+                        "curl 返回无效 HTTP 状态码 [invalid HTTP status]: {}",
+                        text.trim()
+                    ),
                 ),
-            )
-        })?;
+                retryable: false,
+            })?;
         if !(200..300).contains(&status) {
-            return Err(http_status_error(status, response));
+            return Err(PostError::Server(http_status_error(status, response)));
         }
     }
-    read_response(response)
+    read_response(response).map_err(PostError::Server)
 }
 
 fn read_response(path: &Path) -> Result<Vec<u8>> {
@@ -587,13 +761,14 @@ mod tests {
     }
 
     #[test]
-    fn retry_retries_transient_503_and_skips_444() {
+    fn retry_retries_transient_503_and_skips_444_and_non_retryable_transport() {
         let mut attempts = 0;
-        let ok = post_with_retry(
-            || {
+        let ok = post_with_retry_budget(
+            Duration::from_secs(30),
+            |_| {
                 attempts += 1;
                 if attempts < 2 {
-                    Err(server_fail("http_503", "HTTP 503"))
+                    Err(PostError::Server(server_fail("http_503", "HTTP 503")))
                 } else {
                     Ok(vec![1, 2, 3])
                 }
@@ -605,16 +780,103 @@ mod tests {
         assert_eq!(ok, vec![1, 2, 3]);
 
         let mut permanent_attempts = 0;
-        let err = post_with_retry(
-            || {
+        let err = post_with_retry_budget(
+            Duration::from_secs(30),
+            |_| {
                 permanent_attempts += 1;
-                Err(server_fail("not_registered", "HTTP 444"))
+                Err(PostError::Server(server_fail("not_registered", "HTTP 444")))
             },
             |_| {},
         )
         .expect_err("444 must not retry");
         assert_eq!(permanent_attempts, 1);
         assert_eq!(err.code(), Some("not_registered"));
+
+        // 超时/断网类传输错误必须快速失败，不得整轮重试。
+        let mut timeout_attempts = 0;
+        let err = post_with_retry_budget(
+            Duration::from_secs(30),
+            |_| {
+                timeout_attempts += 1;
+                Err(PostError::Transport {
+                    error: transport_fail("timeout", "timed out"),
+                    retryable: false,
+                })
+            },
+            |_| {},
+        )
+        .expect_err("timeout must not retry");
+        assert_eq!(timeout_attempts, 1);
+        assert_eq!(err.code(), Some("timeout"));
+
+        // 所有工具不可用时也不应再整轮重试。
+        let mut missing_attempts = 0;
+        let err = post_with_retry_budget(
+            Duration::from_secs(30),
+            |_| {
+                missing_attempts += 1;
+                Err(PostError::ToolUnavailable(transport_fail(
+                    "all_transports_failed",
+                    "no tools",
+                )))
+            },
+            |_| {},
+        )
+        .expect_err("missing tools must not retry");
+        assert_eq!(missing_attempts, 1);
+        assert_eq!(err.code(), Some("all_transports_failed"));
+
+        // 预算不足以支撑重试时即使 503 也立即停止。
+        let mut budget_attempts = 0;
+        let _ = post_with_retry_budget(
+            Duration::from_secs(1),
+            |_| {
+                budget_attempts += 1;
+                Err(PostError::Server(server_fail("http_503", "HTTP 503")))
+            },
+            |_| {},
+        )
+        .expect_err("insufficient budget must stop retrying");
+        assert_eq!(budget_attempts, 1);
+    }
+
+    #[test]
+    fn post_tools_fast_fail_on_transport_and_fallback_only_when_tool_unavailable() {
+        let tools = vec![("curl", "curl"), ("wget", "wget"), ("busybox", "busybox")];
+        let mut calls = 0;
+        let err = post_with_tools_budget(tools, Duration::from_secs(20), |_, _, _| {
+            calls += 1;
+            Err(PostError::Transport {
+                error: transport_fail("network_failed", "network unreachable"),
+                retryable: false,
+            })
+        })
+        .expect_err("transport error must not cascade to wget/busybox");
+        assert_eq!(calls, 1);
+        assert!(matches!(
+            err,
+            PostError::Transport {
+                retryable: false,
+                ..
+            }
+        ));
+
+        let tools = vec![("curl", "curl"), ("wget", "wget")];
+        let mut fallback_calls = 0;
+        let bytes = post_with_tools_budget(tools, Duration::from_secs(20), |tool, _, _| {
+            fallback_calls += 1;
+            if *tool == "curl" {
+                Err(PostError::ToolUnavailable(transport_fail(
+                    "tool_missing",
+                    "curl missing",
+                )))
+            } else {
+                Ok(vec![9, 8, 7])
+            }
+        })
+        .expect("missing curl falls back to wget");
+        assert_eq!(fallback_calls, 2);
+        assert_eq!(bytes, vec![9, 8, 7]);
     }
 
     #[test]

@@ -231,9 +231,11 @@ jobs:
           # 固定名镜像仍同步，供手动下载兜底
           cp "${WORKSPACE}/out/teeforge_cd-${VERSION}.zip" files/teeforge_cd-Release.zip
 
-          # 稳定版 updateJson 的 zipUrl 直接指向不可变 GitHub Release tag 资产并附带 sha256，
-          # 避免 CDN 或 page 分支被篡改时向管理器推送恶意 ZIP。
-          # Point zipUrl directly to the immutable GitHub Release asset with sha256 to harden updateJson.
+          # 稳定版 updateJson 仍托管于自建 CDN（page 分支）以兼顾访问可达性，zipUrl 指向 GitHub Release 资产；
+          # 注意：Magisk / KernelSU / APatch 管理器不会自动校验 updateJson 中的 sha256，且该 JSON 本身
+          # 来自 page 分支，因此 sha256 仅用于人工核验（对照 Release SHA256SUMS），不构成防 CDN 篡改保证。
+          # Keep updateJson on the CDN for reachability with zipUrl pointing to the GitHub Release asset.
+          # Managers do not verify the `sha256` field; it is informational for manual verification only.
           cat > files/update/release.json << EOF
           {
             "versionCode": $VERSION_CODE,

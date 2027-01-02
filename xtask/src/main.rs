@@ -645,7 +645,7 @@ fn package() -> Result<()> {
         // Generate dev config.conf (debug=1) in staging instead of dirtying module/ in the source tree.
         fs::write(
             stage.join("config.conf"),
-            "# TeeForge-CD User Configuration (dev build)\ndebug=1\nblhide=1\nblhide_boot=1\nblhide_security=1\nblhide_vendor=1\nblhide_oem=1\nblhide_secureboot=1\nblhide_realme=1\nblhide_recovery=1\nblhide_developer=1\nblhide_selinux=1\nblhide_virtual=1\nblhide_delete=1\n",
+            "# TeeForge-CD User Configuration (dev build)\ndebug=1\nrkp_ta_variant=auto\nblhide=1\nblhide_boot=1\nblhide_security=1\nblhide_vendor=1\nblhide_oem=1\nblhide_secureboot=1\nblhide_realme=1\nblhide_recovery=1\nblhide_developer=1\nblhide_selinux=1\nblhide_virtual=1\nblhide_delete=1\nblhide_force_build=0\n",
         )?;
     }
     fs::write(stage.join("module.prop"), module_prop)?;

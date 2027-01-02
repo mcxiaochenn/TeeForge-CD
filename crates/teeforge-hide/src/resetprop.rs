@@ -13,7 +13,7 @@ const CANDIDATES: &[&str] = &[
 ];
 
 const DUMP_TIMEOUT: Duration = Duration::from_secs(5);
-const PROP_OP_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const PROP_OP_TIMEOUT: Duration = Duration::from_secs(3);
 const SINGLE_GETPROP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DUMP_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
@@ -26,18 +26,19 @@ const NO_TRIGGER_UNSUPPORTED: u8 = 2;
 /// Cache whether `resetprop -n` is supported so unsupported builds do not double-fork every property.
 static NO_TRIGGER_STATE: AtomicU8 = AtomicU8::new(NO_TRIGGER_UNKNOWN);
 
-/// `resetprop` 执行错误分类：区分工具不可用（缺失/无法启动）与单条属性操作失败。
-/// Classifies `resetprop` errors between tool unavailability and per-property failure.
+/// `resetprop` 执行错误分类：区分工具不可用、超时/全局时限与单条属性操作失败。
+/// Classifies `resetprop` errors between tool unavailability, timeout/deadline, and per-property failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
     Unavailable(String),
+    Timeout(String),
     Failed(String),
 }
 
 impl fmt::Display for ExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable(msg) | Self::Failed(msg) => f.write_str(msg),
+            Self::Unavailable(msg) | Self::Timeout(msg) | Self::Failed(msg) => f.write_str(msg),
         }
     }
 }
@@ -113,16 +114,33 @@ fn read_capped(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
 enum TimedError {
     Spawn(io::Error),
     Timeout(Duration),
+    DeadlineExceeded,
     Wait(String),
 }
 
-/// 带超时保护和双管道排空的子进程执行，防止 `post-fs-data` 同步阶段因属性服务异常永久阻塞开机。
-/// Bounded-timeout child execution with concurrent pipe draining to prevent early-boot hangs.
+/// 带单步超时、全局 deadline 与双管道排空的子进程执行，防止 `post-fs-data` 同步阶段阻塞开机。
+/// Bounded-timeout child execution with global deadline and concurrent pipe draining.
 fn run_with_timeout(
     mut command: Command,
     timeout: Duration,
+    deadline: Option<Instant>,
     stdout_limit: usize,
 ) -> Result<Output, TimedError> {
+    let (effective_timeout, hit_deadline) = match deadline {
+        Some(limit) => {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TimedError::DeadlineExceeded);
+            }
+            if remaining <= timeout {
+                (remaining, true)
+            } else {
+                (timeout, false)
+            }
+        }
+        None => (timeout, false),
+    };
+
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -147,8 +165,8 @@ fn run_with_timeout(
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < timeout => {
-                thread::sleep(interval.min(timeout.saturating_sub(started.elapsed())));
+            Ok(None) if started.elapsed() < effective_timeout => {
+                thread::sleep(interval.min(effective_timeout.saturating_sub(started.elapsed())));
                 interval = (interval * 2).min(Duration::from_millis(50));
             }
             Ok(None) => {
@@ -156,7 +174,11 @@ fn run_with_timeout(
                 let _ = child.wait();
                 let _ = out_handle.join();
                 let _ = err_handle.join();
-                return Err(TimedError::Timeout(timeout));
+                return Err(if hit_deadline {
+                    TimedError::DeadlineExceeded
+                } else {
+                    TimedError::Timeout(effective_timeout)
+                });
             }
             Err(error) => {
                 let _ = child.kill();
@@ -187,7 +209,7 @@ fn run_with_timeout(
 pub fn get_single(name: &str) -> Option<String> {
     let mut cmd = Command::new("getprop");
     cmd.arg(name);
-    let output = run_with_timeout(cmd, SINGLE_GETPROP_TIMEOUT, 4096).ok()?;
+    let output = run_with_timeout(cmd, SINGLE_GETPROP_TIMEOUT, None, 4096).ok()?;
     output
         .status
         .success()
@@ -199,10 +221,10 @@ pub fn get_single(name: &str) -> Option<String> {
 /// Read the property baseline. `getprop` comes first: its format is stable and it does
 /// not depend on the root manager's resetprop build; some KernelSU forks print nothing
 /// when resetprop is invoked without arguments.
-pub fn dump() -> Result<Dump, String> {
+pub fn dump(deadline: Option<Instant>) -> Result<Dump, String> {
     let mut errors = Vec::new();
 
-    match dump_getprop() {
+    match dump_getprop(deadline) {
         Ok(entries) if !entries.is_empty() => {
             return Ok(Dump {
                 entries,
@@ -210,11 +232,16 @@ pub fn dump() -> Result<Dump, String> {
             });
         }
         Ok(_) => errors.push("getprop 输出为空 [getprop returned nothing]".to_owned()),
-        Err(error) => errors.push(error),
+        Err(error) => {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return Err(error);
+            }
+            errors.push(error);
+        }
     }
 
     let tool = find_tool();
-    match dump_resetprop(&tool) {
+    match dump_resetprop(&tool, deadline) {
         Ok(entries) if !entries.is_empty() => {
             return Ok(Dump {
                 entries,
@@ -232,14 +259,21 @@ pub fn dump() -> Result<Dump, String> {
     Err(errors.join("; "))
 }
 
-fn dump_getprop() -> Result<Vec<(String, String)>, String> {
-    let output = run_with_timeout(Command::new("getprop"), DUMP_TIMEOUT, MAX_DUMP_BYTES).map_err(
-        |error| match error {
-            TimedError::Spawn(e) => format!("无法执行 getprop: {e}"),
-            TimedError::Timeout(d) => format!("getprop 执行超时 [timed out]: {}s", d.as_secs()),
-            TimedError::Wait(e) => format!("等待 getprop 失败: {e}"),
-        },
-    )?;
+fn dump_getprop(deadline: Option<Instant>) -> Result<Vec<(String, String)>, String> {
+    let output = run_with_timeout(
+        Command::new("getprop"),
+        DUMP_TIMEOUT,
+        deadline,
+        MAX_DUMP_BYTES,
+    )
+    .map_err(|error| match error {
+        TimedError::Spawn(e) => format!("无法执行 getprop: {e}"),
+        TimedError::Timeout(d) => format!("getprop 执行超时 [timed out]: {}s", d.as_secs()),
+        TimedError::DeadlineExceeded => {
+            "getprop 超过阶段全局时限 [stage deadline exceeded]".to_owned()
+        }
+        TimedError::Wait(e) => format!("等待 getprop 失败: {e}"),
+    })?;
     if !output.status.success() {
         return Err(format!(
             "getprop 退出码 {} [exit code {}]",
@@ -250,16 +284,20 @@ fn dump_getprop() -> Result<Vec<(String, String)>, String> {
     Ok(parse_getprop(&String::from_utf8_lossy(&output.stdout)))
 }
 
-fn dump_resetprop(tool: &Path) -> Result<Vec<(String, String)>, String> {
-    let output =
-        run_with_timeout(Command::new(tool), DUMP_TIMEOUT, MAX_DUMP_BYTES).map_err(|error| {
-            match error {
-                TimedError::Spawn(e) => format!("无法执行 {}: {e}", tool.display()),
-                TimedError::Timeout(d) => {
-                    format!("{} 执行超时 [timed out]: {}s", tool.display(), d.as_secs())
-                }
-                TimedError::Wait(e) => format!("等待 {} 失败: {e}", tool.display()),
+fn dump_resetprop(tool: &Path, deadline: Option<Instant>) -> Result<Vec<(String, String)>, String> {
+    let output = run_with_timeout(Command::new(tool), DUMP_TIMEOUT, deadline, MAX_DUMP_BYTES)
+        .map_err(|error| match error {
+            TimedError::Spawn(e) => format!("无法执行 {}: {e}", tool.display()),
+            TimedError::Timeout(d) => {
+                format!("{} 执行超时 [timed out]: {}s", tool.display(), d.as_secs())
             }
+            TimedError::DeadlineExceeded => {
+                format!(
+                    "{} 超过阶段全局时限 [stage deadline exceeded]",
+                    tool.display()
+                )
+            }
+            TimedError::Wait(e) => format!("等待 {} 失败: {e}", tool.display()),
         })?;
     if !output.status.success() {
         return Err(format!(
@@ -340,7 +378,75 @@ pub fn parse_dump(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn set(tool: &Path, name: &str, value: &str) -> Result<(), ExecError> {
+enum RunFailure {
+    Unavailable(String),
+    Timeout(String),
+    Exit {
+        message: String,
+        unsupported_option: bool,
+    },
+    Other(String),
+}
+
+impl RunFailure {
+    fn into_exec_error(self) -> ExecError {
+        match self {
+            Self::Unavailable(msg) => ExecError::Unavailable(msg),
+            Self::Timeout(msg) => ExecError::Timeout(msg),
+            Self::Exit { message, .. } | Self::Other(message) => ExecError::Failed(message),
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Unavailable(msg)
+            | Self::Timeout(msg)
+            | Self::Exit { message: msg, .. }
+            | Self::Other(msg) => msg,
+        }
+    }
+}
+
+/// 仅当命令明确输出用法提示或未知/非法参数错误时，才认定该 `resetprop` 构建不支持 `-n`。
+/// Treat `-n` as unsupported only on explicit usage or unknown/invalid option diagnostics.
+fn output_indicates_unsupported_option(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    [
+        "usage:",
+        "unknown option",
+        "unrecognized option",
+        "invalid option",
+        "illegal option",
+        "unsupported option",
+        "bad option",
+        "unknown flag",
+        "unrecognized flag",
+        "invalid flag",
+        "unexpected argument",
+        "unexpected option",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+
+fn cache_no_trigger_unsupported() {
+    // 仅从 UNKNOWN 迁到 UNSUPPORTED；已确认支持 -n 后绝不被后续异常覆盖。
+    // Transition only from UNKNOWN to UNSUPPORTED so a confirmed `-n` build is never poisoned.
+    let _ = NO_TRIGGER_STATE.compare_exchange(
+        NO_TRIGGER_UNKNOWN,
+        NO_TRIGGER_UNSUPPORTED,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+}
+
+pub fn set_with_timeouts(
+    tool: &Path,
+    name: &str,
+    value: &str,
+    op_timeout: Duration,
+    deadline: Option<Instant>,
+) -> Result<(), ExecError> {
     let is_persist = name.starts_with("persist.");
     let state = NO_TRIGGER_STATE.load(Ordering::Relaxed);
 
@@ -352,78 +458,124 @@ pub fn set(tool: &Path, name: &str, value: &str) -> Result<(), ExecError> {
                 "resetprop 不支持 -n，跳过 persist.* 写入以免触发持久化 [resetprop lacks -n; skipping persist.*]".to_owned(),
             ));
         }
-        return match run(tool, &["-n", name, value]) {
+        return match run_checked(tool, &["-n", name, value], op_timeout, deadline) {
             Ok(()) => {
                 NO_TRIGGER_STATE.store(NO_TRIGGER_SUPPORTED, Ordering::Relaxed);
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(RunFailure::Exit {
+                unsupported_option: true,
+                ..
+            }) => {
+                cache_no_trigger_unsupported();
+                Err(ExecError::Failed(
+                    "resetprop 不支持 -n，跳过 persist.* 写入以免触发持久化 [resetprop lacks -n; skipping persist.*]".to_owned(),
+                ))
+            }
+            Err(error) => Err(error.into_exec_error()),
         };
     }
 
     if state == NO_TRIGGER_UNSUPPORTED {
-        return run(tool, &[name, value]);
+        return run_checked(tool, &[name, value], op_timeout, deadline)
+            .map_err(RunFailure::into_exec_error);
     }
 
-    match run(tool, &["-n", name, value]) {
+    match run_checked(tool, &["-n", name, value], op_timeout, deadline) {
         Ok(()) => {
             NO_TRIGGER_STATE.store(NO_TRIGGER_SUPPORTED, Ordering::Relaxed);
             Ok(())
         }
-        // 工具本身无法启动时直接返回 Unavailable，不再无意义重试不带 -n。
-        // Return Unavailable immediately when the binary cannot spawn; never retry without -n.
-        Err(error @ ExecError::Unavailable(_)) => Err(error),
-        // 部分 resetprop 不接受 -n；不带该参数时 ro. 属性仍直接写属性区。
-        // Some builds reject -n; without it ro. properties are still written directly.
-        Err(ExecError::Failed(with_flag)) => match run(tool, &[name, value]) {
+        // 工具无法启动或执行超时时立即返回，不做无意义回退，也不污染 -n 能力缓存。
+        // Return immediately on spawn failure or timeout without retrying or poisoning the `-n` cache.
+        Err(RunFailure::Unavailable(msg)) => Err(ExecError::Unavailable(msg)),
+        Err(RunFailure::Timeout(msg)) => Err(ExecError::Timeout(msg)),
+        Err(RunFailure::Other(msg)) => Err(ExecError::Failed(msg)),
+        // 单属性 -n 退出非零时尝试不带 -n 回退；但仅在明确 usage/unknown-option 时才缓存整轮不支持 -n，
+        // 避免单属性 SELinux 拒绝等偶发错误污染后续属性和 persist.* 策略。
+        Err(RunFailure::Exit {
+            message: with_flag,
+            unsupported_option,
+        }) => match run_checked(tool, &[name, value], op_timeout, deadline) {
             Ok(()) => {
-                NO_TRIGGER_STATE.store(NO_TRIGGER_UNSUPPORTED, Ordering::Relaxed);
+                if unsupported_option {
+                    cache_no_trigger_unsupported();
+                }
                 Ok(())
             }
-            Err(error @ ExecError::Unavailable(_)) => Err(error),
-            Err(ExecError::Failed(without_flag)) => Err(ExecError::Failed(format!(
-                "带 -n: {with_flag}；不带 -n: {without_flag}"
+            Err(RunFailure::Unavailable(msg)) => Err(ExecError::Unavailable(msg)),
+            Err(RunFailure::Timeout(msg)) => Err(ExecError::Timeout(msg)),
+            Err(without_flag) => Err(ExecError::Failed(format!(
+                "带 -n: {with_flag}；不带 -n: {}",
+                without_flag.into_message()
             ))),
         },
     }
 }
 
-pub fn delete(tool: &Path, name: &str) -> Result<(), ExecError> {
-    run(tool, &["--delete", name])
+pub fn delete_with_timeouts(
+    tool: &Path,
+    name: &str,
+    op_timeout: Duration,
+    deadline: Option<Instant>,
+) -> Result<(), ExecError> {
+    run_checked(tool, &["--delete", name], op_timeout, deadline)
+        .map_err(RunFailure::into_exec_error)
 }
 
-fn run(tool: &Path, args: &[&str]) -> Result<(), ExecError> {
+fn run_checked(
+    tool: &Path,
+    args: &[&str],
+    op_timeout: Duration,
+    deadline: Option<Instant>,
+) -> Result<(), RunFailure> {
     let mut command = Command::new(tool);
     command.args(args);
-    let output = run_with_timeout(command, PROP_OP_TIMEOUT, 4096).map_err(|error| match error {
-        TimedError::Spawn(e) => ExecError::Unavailable(format!("无法执行 {}: {e}", tool.display())),
-        TimedError::Timeout(d) => ExecError::Failed(format!(
-            "{} 执行超时 [timed out]: {}s",
-            tool.display(),
-            d.as_secs()
-        )),
-        TimedError::Wait(e) => ExecError::Failed(format!("等待 {} 失败: {e}", tool.display())),
-    })?;
+    let output =
+        run_with_timeout(command, op_timeout, deadline, 4096).map_err(|error| match error {
+            TimedError::Spawn(e) => {
+                RunFailure::Unavailable(format!("无法执行 {}: {e}", tool.display()))
+            }
+            TimedError::Timeout(d) => RunFailure::Timeout(format!(
+                "{} 执行超时 [timed out]: {}ms",
+                tool.display(),
+                d.as_millis()
+            )),
+            TimedError::DeadlineExceeded => RunFailure::Timeout(format!(
+                "{} 超过阶段全局时限 [stage deadline exceeded]",
+                tool.display()
+            )),
+            TimedError::Wait(e) => RunFailure::Other(format!("等待 {} 失败: {e}", tool.display())),
+        })?;
     if output.status.success() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let unsupported_option = output_indicates_unsupported_option(&stderr, &stdout);
     let detail = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
     let detail = if detail.is_empty() {
         String::new()
     } else {
         format!(": {}", detail.chars().take(160).collect::<String>())
     };
-    Err(ExecError::Failed(format!(
-        "退出码 {} [exit code {}]{detail}",
-        output.status.code().unwrap_or(128),
-        output.status.code().unwrap_or(128)
-    )))
+    let code = output.status.code().unwrap_or(128);
+    Err(RunFailure::Exit {
+        message: format!("退出码 {code} [exit code {code}]{detail}"),
+        unsupported_option,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static NO_TRIGGER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn set_default(tool: &Path, name: &str, value: &str) -> Result<(), ExecError> {
+        set_with_timeouts(tool, name, value, PROP_OP_TIMEOUT, None)
+    }
 
     #[test]
     fn parses_getprop_brackets_and_multiline_values() {
@@ -488,10 +640,11 @@ mod tests {
 
     #[test]
     fn missing_tool_reports_unavailable_without_retrying() {
+        let _guard = NO_TRIGGER_TEST_LOCK.lock().unwrap();
         NO_TRIGGER_STATE.store(NO_TRIGGER_UNKNOWN, Ordering::Relaxed);
         let missing = Path::new("teeforge-resetprop-does-not-exist");
         assert!(!tool_exists(missing));
-        let error = set(missing, "a", "b").expect_err("missing tool must fail");
+        let error = set_default(missing, "a", "b").expect_err("missing tool must fail");
         assert!(matches!(error, ExecError::Unavailable(_)));
         let text = error.to_string();
         assert!(text.contains("无法执行"), "{text}");
@@ -500,17 +653,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn run_with_timeout_reaps_hung_command() {
+    fn run_with_timeout_reaps_hung_command_and_honors_deadline() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 2"]);
-        let result = run_with_timeout(cmd, Duration::from_millis(60), 1024);
+        let result = run_with_timeout(cmd, Duration::from_millis(60), None, 1024);
         assert!(matches!(result, Err(TimedError::Timeout(_))));
+
+        let mut cmd2 = Command::new("sh");
+        cmd2.args(["-c", "sleep 2"]);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let result = run_with_timeout(cmd2, Duration::from_secs(5), Some(deadline), 1024);
+        assert!(matches!(result, Err(TimedError::DeadlineExceeded)));
     }
 
     #[cfg(unix)]
     #[test]
-    fn caches_missing_n_flag_and_never_falls_back_on_persist() {
+    fn caches_missing_n_flag_only_on_explicit_unsupported_option() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = NO_TRIGGER_TEST_LOCK.lock().unwrap();
         NO_TRIGGER_STATE.store(NO_TRIGGER_UNKNOWN, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "teeforge-hide-mock-resetprop-{}",
@@ -523,19 +683,19 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = \"-n\" ]; then exit 1; fi\nexit 0\n",
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = \"-n\" ]; then echo 'resetprop: unknown option -- n' >&2; exit 1; fi\nexit 0\n",
                 log_file.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // 首次非 persist 属性：先试 -n 失败，再不带 -n 成功并缓存不支持 -n。
-        set(&script, "ro.boot.flash.locked", "1").unwrap();
+        // 首次非 persist 属性：-n 明确报 unknown option，回退无 -n 成功并缓存不支持 -n。
+        set_default(&script, "ro.boot.flash.locked", "1").unwrap();
         // 第二次非 persist 属性：应直接不带 -n，仅多出 1 次调用。
-        set(&script, "ro.secure", "1").unwrap();
+        set_default(&script, "ro.secure", "1").unwrap();
         // persist.* 属性在不支持 -n 时直接报错，绝不回退写盘。
-        let persist_err = set(&script, "persist.sys.debuggable", "0").unwrap_err();
+        let persist_err = set_default(&script, "persist.sys.debuggable", "0").unwrap_err();
         assert!(matches!(persist_err, ExecError::Failed(_)));
 
         let calls = std::fs::read_to_string(&log_file).unwrap();
@@ -546,6 +706,66 @@ mod tests {
                 "-n ro.boot.flash.locked 1",
                 "ro.boot.flash.locked 1",
                 "ro.secure 1"
+            ]
+        );
+        NO_TRIGGER_STATE.store(NO_TRIGGER_UNKNOWN, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selinux_or_timeout_failure_never_poisons_no_trigger_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = NO_TRIGGER_TEST_LOCK.lock().unwrap();
+        NO_TRIGGER_STATE.store(NO_TRIGGER_UNKNOWN, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "teeforge-hide-selinux-resetprop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-resetprop");
+        let log_file = dir.join("calls.log");
+        // 第一条属性模拟单属性 SELinux 拒绝 -n 但无 -n 成功；第二条与 persist.* 均正常支持 -n；
+        // ro.hang 在 -n 时超时，不应回退无 -n 也不应污染缓存。
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = \"-n\" ] && [ \"$2\" = \"ro.selinux.denied\" ]; then echo 'Permission denied' >&2; exit 1; fi\nif [ \"$1\" = \"-n\" ] && [ \"$2\" = \"ro.hang\" ]; then exec sleep 2; fi\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        set_default(&script, "ro.selinux.denied", "1").unwrap();
+        assert_eq!(NO_TRIGGER_STATE.load(Ordering::Relaxed), NO_TRIGGER_UNKNOWN);
+
+        // 超时不回退无 -n，也不污染缓存。
+        let timeout_err =
+            set_with_timeouts(&script, "ro.hang", "1", Duration::from_millis(60), None)
+                .expect_err("hung -n must time out");
+        assert!(matches!(timeout_err, ExecError::Timeout(_)));
+        assert_eq!(NO_TRIGGER_STATE.load(Ordering::Relaxed), NO_TRIGGER_UNKNOWN);
+
+        // 后续普通属性和 persist.* 仍正常走 -n。
+        set_default(&script, "ro.secure", "1").unwrap();
+        assert_eq!(
+            NO_TRIGGER_STATE.load(Ordering::Relaxed),
+            NO_TRIGGER_SUPPORTED
+        );
+        set_default(&script, "persist.sys.debuggable", "0").unwrap();
+
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "-n ro.selinux.denied 1",
+                "ro.selinux.denied 1",
+                "-n ro.hang 1",
+                "-n ro.secure 1",
+                "-n persist.sys.debuggable 0",
             ]
         );
         NO_TRIGGER_STATE.store(NO_TRIGGER_UNKNOWN, Ordering::Relaxed);

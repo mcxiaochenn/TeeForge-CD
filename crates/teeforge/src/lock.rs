@@ -49,8 +49,27 @@ pub(crate) fn acquire(lock_path: &Path, timeout: Duration) -> Result<FileLock> {
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(lock_path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    TfError::new(format!(
+                        "锁文件不能是符号链接 [Lock file must not be a symlink]: {}",
+                        lock_path.display()
+                    ))
+                } else {
+                    TfError::from(e).context(lock_path.display())
+                }
+            })?;
+        let metadata = file
+            .metadata()
             .map_err(|e| TfError::from(e).context(lock_path.display()))?;
+        if !metadata.is_file() {
+            return Err(TfError::new(format!(
+                "锁文件必须是普通文件 [Lock file must be a regular file]: {}",
+                lock_path.display()
+            )));
+        }
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
 
         let started = Instant::now();
@@ -127,6 +146,27 @@ mod tests {
         thread::sleep(Duration::from_millis(40));
         drop(guard);
         assert!(handle.join().unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flock_rejects_symlink_lock_path() {
+        use std::os::unix::fs::symlink;
+        let dir =
+            std::env::temp_dir().join(format!("teeforge-lock-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim.txt");
+        let link = dir.join(".lock");
+        fs::write(&target, b"untouched").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let err = acquire(&link, Duration::from_secs(1))
+            .err()
+            .expect("symlink lock file must be rejected");
+        assert!(err.to_string().contains("符号链接"), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
 
         let _ = fs::remove_dir_all(&dir);
     }

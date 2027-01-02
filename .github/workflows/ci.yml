@@ -14,25 +14,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: webroot/package-lock.json
 
+      - name: Cache NDK
+        id: cache-ndk
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /tmp/android-ndk-r27d
+          key: android-ndk-r27d-linux-601246087a682d1944e1e16dd85bc6e49560fe8b6d61255be2829178c8ed15d9
+
       - name: Setup NDK
+        env:
+          NDK_CACHE_HIT: ${{ steps.cache-ndk.outputs.cache-hit }}
+          NDK_SHA256: 601246087a682d1944e1e16dd85bc6e49560fe8b6d61255be2829178c8ed15d9
         run: |
-          wget -q https://dl.google.com/android/repository/android-ndk-r27d-linux.zip -O /tmp/ndk.zip
-          unzip -q /tmp/ndk.zip -d /tmp/
+          if [ "$NDK_CACHE_HIT" != "true" ]; then
+            wget -q https://dl.google.com/android/repository/android-ndk-r27d-linux.zip -O /tmp/ndk.zip
+            echo "${NDK_SHA256}  /tmp/ndk.zip" | sha256sum -c -
+            unzip -q /tmp/ndk.zip -d /tmp/
+            rm -f /tmp/ndk.zip
+          fi
           echo "NDK=/tmp/android-ndk-r27d" >> "$GITHUB_ENV"
 
       - name: Rust formatting

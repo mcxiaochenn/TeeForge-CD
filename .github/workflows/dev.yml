@@ -17,44 +17,71 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
+      - name: Cache NDK
+        id: cache-ndk
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /tmp/android-ndk-r27d
+          key: android-ndk-r27d-linux-601246087a682d1944e1e16dd85bc6e49560fe8b6d61255be2829178c8ed15d9
+
       - name: Setup NDK
+        env:
+          NDK_CACHE_HIT: ${{ steps.cache-ndk.outputs.cache-hit }}
+          NDK_SHA256: 601246087a682d1944e1e16dd85bc6e49560fe8b6d61255be2829178c8ed15d9
         run: |
-          wget -q https://dl.google.com/android/repository/android-ndk-r27d-linux.zip -O /tmp/ndk.zip
-          unzip -q /tmp/ndk.zip -d /tmp/
-          echo "NDK=/tmp/android-ndk-r27d" >> $GITHUB_ENV
+          if [ "$NDK_CACHE_HIT" != "true" ]; then
+            wget -q https://dl.google.com/android/repository/android-ndk-r27d-linux.zip -O /tmp/ndk.zip
+            echo "${NDK_SHA256}  /tmp/ndk.zip" | sha256sum -c -
+            unzip -q /tmp/ndk.zip -d /tmp/
+            rm -f /tmp/ndk.zip
+          fi
+          echo "NDK=/tmp/android-ndk-r27d" >> "$GITHUB_ENV"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: webroot/package-lock.json
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          components: clippy, rustfmt
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Rust lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Host tests
+        run: cargo test --workspace --locked
 
       - name: Get version info
         id: ver
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           COMMIT_COUNT=$(git rev-list --count HEAD)
           COMMIT_HASH=$(git rev-parse --short HEAD)
 
-          LATEST_TAG=$(gh release list -R ${{ github.repository }} --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null)
+          LATEST_TAG=$(gh release list -R "$REPO" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null)
           if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" = "null" ]; then
             LATEST_TAG="v0.0.0"
           fi
 
           DEV_VERSION="${LATEST_TAG}-${COMMIT_HASH}"
 
-          echo "version=$DEV_VERSION" >> $GITHUB_OUTPUT
-          echo "versionCode=$COMMIT_COUNT" >> $GITHUB_OUTPUT
-          echo "commitHash=$COMMIT_HASH" >> $GITHUB_OUTPUT
+          echo "version=$DEV_VERSION" >> "$GITHUB_OUTPUT"
+          echo "versionCode=$COMMIT_COUNT" >> "$GITHUB_OUTPUT"
+          echo "commitHash=$COMMIT_HASH" >> "$GITHUB_OUTPUT"
 
       - name: Build
         env:
@@ -64,8 +91,8 @@ jobs:
         run: |
           echo "Building version=$VERSION code=$VERSION_CODE"
 
-          # module.prop 的 version/versionCode 由 build.sh 用 VERSION/VERSION_CODE 环境变量自动生成
-          # module.prop version/versionCode are auto-written by build.sh from VERSION/VERSION_CODE env
+          # module.prop 的 version/versionCode 由 xtask 用 VERSION/VERSION_CODE 环境变量自动生成
+          # module.prop version/versionCode are auto-written by xtask from VERSION/VERSION_CODE env
           # config.conf 已从仓库移除，dev 构建动态生成（debug=1）
           # config.conf removed from repo, generate dynamically for dev (debug=1)
           cat > module/config.conf << 'OUTER'
@@ -88,8 +115,13 @@ jobs:
           chmod +x package.sh
           ./package.sh
 
+      - name: Verify outputs
+        run: |
+          cargo run --locked -p xtask -- verify
+          (cd out/build/teeforge_cd && sha256sum -c .sha256)
+
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: teeforge_cd-${{ steps.ver.outputs.version }}
           path: |
@@ -98,15 +130,18 @@ jobs:
           retention-days: 30
 
       - name: Generate changelog
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION_CODE: ${{ steps.ver.outputs.versionCode }}
+          COMMIT_HASH: ${{ steps.ver.outputs.commitHash }}
         run: |
-          COMMIT_HASH="${{ steps.ver.outputs.commitHash }}"
           # 写入头部 Write header
           cat > /tmp/CHANGELOG.md << EOF
-          ## TeeForge-CD Dev ${{ steps.ver.outputs.version }}
+          ## TeeForge-CD Dev ${VERSION}
 
           ### 构建信息 Build Info
-          - Version: \`${{ steps.ver.outputs.version }}\`
-          - Version Code: \`${{ steps.ver.outputs.versionCode }}\`
+          - Version: \`${VERSION}\`
+          - Version Code: \`${VERSION_CODE}\`
           - Commit: \`${COMMIT_HASH}\`
 
           ### 最近提交 Recent Commits
@@ -118,17 +153,20 @@ jobs:
         env:
           VERSION: ${{ steps.ver.outputs.version }}
           VERSION_CODE: ${{ steps.ver.outputs.versionCode }}
+          WORKSPACE: ${{ github.workspace }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # 克隆 page 分支 Clone page branch
-          git clone --branch page --single-branch https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git /tmp/page_push
+          git clone --branch page --single-branch "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" /tmp/page_push
           cd /tmp/page_push
 
           # 准备 dev 文件 Prepare dev files
           mkdir -p files/dev/update
-          cp ${{ github.workspace }}/out/teeforge_cd-*.zip files/dev/teeforge_cd-dev.zip
+          cp "${WORKSPACE}"/out/teeforge_cd-*.zip files/dev/teeforge_cd-dev.zip
           cp /tmp/CHANGELOG.md files/dev/CHANGELOG.md
 
-          # 生成 dev.json
+          # 生成 dev.json（供 KernelSU / Magisk / APatch 管理器内置更新使用）
           cat > files/dev/update/dev.json << EOF
           {
             "versionCode": $VERSION_CODE,

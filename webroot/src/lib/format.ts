@@ -48,8 +48,8 @@ export function stageLabel(stage?: string): string {
       return 'keybox';
     case 'target':
       return 'target';
-    case 'update':
-      return 'update';
+    case 'cli':
+      return 'cli';
     default:
       return stage || 'unknown';
   }

@@ -1,4 +1,4 @@
-use crate::config::{Config, KeyboxSource, SYS_CONFIG, TargetMode, USER_CONFIG, UpdateChannel};
+use crate::config::{Config, KeyboxSource, SYS_CONFIG, TargetMode, USER_CONFIG};
 use crate::description;
 use crate::error::{Result, TfError};
 use crate::info;
@@ -8,7 +8,6 @@ use crate::logging::{self, Level};
 use crate::rkp;
 use crate::rootdetect;
 use crate::target;
-use crate::update;
 use crate::volume;
 use serde_json::{Value, json};
 use std::fs;
@@ -31,8 +30,6 @@ struct Options {
     target_list: bool,
     target_apply: Option<PathBuf>,
     target_mode: Option<String>,
-    self_update: Option<String>,
-    update_channel: Option<String>,
     bootstrap: bool,
     json: bool,
     rootdetect: bool,
@@ -92,14 +89,6 @@ fn parse(args: &[String]) -> Result<Options> {
                 index += 1;
                 options.target_mode = Some(need_value(index - 1, "--target-mode")?.clone());
             }
-            "--self-update" => {
-                index += 1;
-                options.self_update = Some(need_value(index - 1, "--self-update")?.clone());
-            }
-            "--update-channel" => {
-                index += 1;
-                options.update_channel = Some(need_value(index - 1, "--update-channel")?.clone());
-            }
             "--bootstrap" => options.bootstrap = true,
             "--json" => options.json = true,
             "--rootdetect" => options.rootdetect = true,
@@ -155,8 +144,6 @@ fn parse(args: &[String]) -> Result<Options> {
         || options.target_list
         || options.target_apply.is_some()
         || options.target_mode.is_some()
-        || options.self_update.is_some()
-        || options.update_channel.is_some()
         || options.bootstrap
         || options.volume.is_some();
     if (modifiers && other_action)
@@ -196,7 +183,9 @@ fn usage(program: &str) {
     println!("\n选项 Options:");
     println!("  --generate          更新目标应用配置 [Update target app configuration]");
     println!("  --target-list       列出已安装应用与选择状态 [List apps and selection]");
-    println!("  --target-apply FILE 应用手动选择集合 [Apply a selection file]");
+    println!(
+        "  --target-apply FILE 应用手动选择集合（- 表示从 stdin 读取） [Apply selection file or - for stdin]"
+    );
     println!("  --target-mode MODE  切换 auto/manual 目标模式 [Switch target mode]");
     println!("  --keybox            同步 keybox [Sync keybox]");
     println!("  --remote-slot N     远程池槽位 1/2/3 [Remote slot]");
@@ -211,8 +200,6 @@ fn usage(program: &str) {
     println!(
         "  --rkp-probe         探测 TA 响应约定（诊断用，消耗一次 challenge） [Probe TA response]"
     );
-    println!("  --self-update MODE  check/install 更新模块 [Check or install updates]");
-    println!("  --update-channel C  stable/dev 更新通道 [Update channel]");
     println!("  --bootstrap         输出首屏信息 [Emit bootstrap information]");
     println!("  --json              以 JSON 输出 [Emit JSON]");
     println!("  --rootdetect        检测 root 方式并输出 [Detect root method]");
@@ -237,9 +224,10 @@ fn record(result: Result<()>, failed: &mut bool) {
 
 pub fn run(args: Vec<String>) -> i32 {
     let program = args.first().map_or("teeforge", String::as_str);
-    // 内部入口：TA 子进程只做一次厂商调用，不初始化配置、日志或 root 检测。
-    if let Some(index) = args.iter().position(|arg| arg == "--rkp-ta-worker") {
-        let Some(directory) = args.get(index + 1) else {
+    // 内部入口仅认首参数，避免普通参数的路径值碰巧同名时误入 worker 分支。
+    // Internal worker entries match argv[1] only so path arguments cannot hijack dispatch.
+    if args.get(1).map(String::as_str) == Some("--rkp-ta-worker") {
+        let Some(directory) = args.get(2) else {
             eprintln!("--rkp-ta-worker 需要目录路径 [requires a directory]");
             return 2;
         };
@@ -252,8 +240,8 @@ pub fn run(args: Vec<String>) -> i32 {
         };
     }
     // 内部入口：探测变体同样只做一次厂商调用。
-    if let Some(index) = args.iter().position(|arg| arg == "--rkp-ta-probe") {
-        let (Some(directory), Some(variant)) = (args.get(index + 1), args.get(index + 2)) else {
+    if args.get(1).map(String::as_str) == Some("--rkp-ta-probe") {
+        let (Some(directory), Some(variant)) = (args.get(2), args.get(3)) else {
             eprintln!("--rkp-ta-probe 需要目录与变体序号 [requires a directory and a variant]");
             return 2;
         };
@@ -348,8 +336,6 @@ pub fn run(args: Vec<String>) -> i32 {
         && !options.target_list
         && options.target_apply.is_none()
         && options.target_mode.is_none()
-        && options.self_update.is_none()
-        && options.update_channel.is_none()
         && !options.bootstrap
         && options.volume.is_none();
     if args.len() == 1 && no_action {
@@ -361,8 +347,19 @@ pub fn run(args: Vec<String>) -> i32 {
         return 0;
     }
 
+    let read_only = !options.generate
+        && !options.keybox
+        && !options.rootdetect
+        && !options.update_desc
+        && !options.rkp_issue
+        && !options.rkp_delete
+        && !options.rkp_probe
+        && options.target_apply.is_none()
+        && options.target_mode.is_none()
+        && options.volume.is_none();
+
     let mut failed = false;
-    if !options.skip_rootdetect && !options.rootdetect {
+    if !options.skip_rootdetect && !options.rootdetect && !read_only {
         let root = rootdetect::detect();
         logging::log(
             Level::Info,
@@ -439,7 +436,7 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     }
     if let Some(path) = options.target_apply.clone() {
-        match read_selection(&path)
+        match target::read_selection_input(&path)
             .and_then(|names| target::apply_selection(&config, &user_config, names).map(|_| ()))
         {
             Ok(()) => println!("目标作用域已更新 [target scope updated]"),
@@ -455,69 +452,6 @@ pub fn run(args: Vec<String>) -> i32 {
             ),
             None => record(
                 Err(TfError::new(format!("未知模式 [unknown mode]: {mode}"))),
-                &mut failed,
-            ),
-        }
-    }
-    if let Some(channel) = options.update_channel.as_deref() {
-        match UpdateChannel::parse(channel) {
-            Some(parsed) => record(
-                crate::config::update_key(&user_config, "update_channel", parsed.label()),
-                &mut failed,
-            ),
-            None => record(
-                Err(TfError::new(format!(
-                    "未知通道 [unknown channel]: {channel}"
-                ))),
-                &mut failed,
-            ),
-        }
-    }
-    if let Some(action) = options.self_update.as_deref() {
-        match action {
-            "check" => match update::check_value(&config) {
-                Ok(value) => {
-                    println!(
-                        "当前 [current]: {} ({})  最新 [latest]: {} ({})",
-                        value["current"]["version"].as_str().unwrap_or("-"),
-                        value["current"]["version_code"],
-                        value["latest"]["version"].as_str().unwrap_or("-"),
-                        value["latest"]["version_code"]
-                    );
-                    println!(
-                        "{}",
-                        if value["available"] == json!(true) {
-                            "有可用更新 [update available]"
-                        } else {
-                            "已是最新 [up to date]"
-                        }
-                    );
-                }
-                Err(error) => record(Err(error), &mut failed),
-            },
-            "install" => match update::install_value(&config) {
-                Ok(value) => {
-                    if value["installed"] == json!(true) {
-                        println!(
-                            "已安装 [installed]: {}，重启后生效 [reboot to apply]",
-                            value["version"].as_str().unwrap_or("-")
-                        );
-                    } else {
-                        println!(
-                            "未安装 [not installed]: {}",
-                            value["reason"].as_str().unwrap_or("-")
-                        );
-                        if let Some(path) = value["saved_to"].as_str() {
-                            println!("已保存 [saved]: {path}");
-                        }
-                    }
-                }
-                Err(error) => record(Err(error), &mut failed),
-            },
-            other => record(
-                Err(TfError::new(format!(
-                    "--self-update 只支持 check/install，收到 [got]: {other}"
-                ))),
                 &mut failed,
             ),
         }
@@ -583,12 +517,6 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
     if options.target_mode.is_some() {
         commands.push("target-mode");
     }
-    if options.self_update.is_some() {
-        commands.push("self-update");
-    }
-    if options.update_channel.is_some() {
-        commands.push("update-channel");
-    }
     if commands.len() != 1 {
         return json::fail(
             &TfError::staged(
@@ -646,7 +574,9 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
             })
         });
         let code = json::finish(value);
-        let _ = description::update(config);
+        if code == 0 {
+            let _ = description::update(config);
+        }
         return code;
     }
     if options.rkp_status {
@@ -666,7 +596,9 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
             })
         });
         let code = json::finish(value);
-        let _ = description::update(config);
+        if code == 0 {
+            let _ = description::update(config);
+        }
         return code;
     }
     if options.rkp_artifacts {
@@ -683,7 +615,7 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
         return json::finish(target::list_value(config));
     }
     if let Some(path) = options.target_apply.as_deref() {
-        let value = read_selection(path)
+        let value = target::read_selection_input(path)
             .and_then(|names| target::apply_selection(config, user_config, names));
         return json::finish(value);
     }
@@ -697,72 +629,7 @@ fn run_json(options: &Options, config: &Config, user_config: &Path) -> i32 {
         };
         return json::finish(target::switch_mode(config, user_config, parsed));
     }
-    if let Some(channel) = options.update_channel.as_deref() {
-        let Some(parsed) = UpdateChannel::parse(channel) else {
-            return json::fail(&TfError::staged(
-                "cli",
-                "update_channel",
-                format!("未知通道 [unknown channel]: {channel}"),
-            ));
-        };
-        return match crate::config::update_key(user_config, "update_channel", parsed.label()) {
-            Ok(()) => {
-                json::ok(json!({ "channel": parsed.label() }));
-                0
-            }
-            Err(error) => json::fail(&error),
-        };
-    }
-    if let Some(action) = options.self_update.as_deref() {
-        return match action {
-            "check" => json::finish(update::check_value(config)),
-            "install" => json::finish(update::install_value(config)),
-            other => json::fail(&TfError::staged(
-                "cli",
-                "self_update",
-                format!("--self-update 只支持 check/install，收到 [got]: {other}"),
-            )),
-        };
-    }
     json::fail(&TfError::new("未识别的命令 [no command]"))
-}
-
-/// 读取选择文件：接受 `["pkg"]` 或 `{"packages":["pkg"]}` 两种形态。
-fn read_selection(path: &Path) -> Result<Vec<String>> {
-    let text = fs::read_to_string(path).map_err(|error| {
-        TfError::staged(
-            "target",
-            "selection_unreadable",
-            format!("无法读取选择文件 [cannot read selection file]: {error}"),
-        )
-        .with_raw(json!({ "path": path.display().to_string() }))
-    })?;
-    let value: Value = serde_json::from_str(&text).map_err(|error| {
-        TfError::staged(
-            "target",
-            "selection_invalid",
-            format!("选择文件不是合法 JSON [selection is not valid JSON]: {error}"),
-        )
-    })?;
-    let array = match &value {
-        Value::Array(items) => items.clone(),
-        other => other
-            .get("packages")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| {
-                TfError::staged(
-                    "target",
-                    "selection_invalid",
-                    "选择文件缺少 packages 数组 [missing packages array]",
-                )
-            })?,
-    };
-    Ok(array
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect())
 }
 
 #[cfg(test)]
@@ -860,7 +727,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_option() {
+    fn rejects_unknown_and_removed_self_update_options() {
         assert!(parse(&["teeforge".into(), "--unknown".into()]).is_err());
+        assert!(parse(&["teeforge".into(), "--self-update".into(), "check".into()]).is_err());
+        assert!(parse(&["teeforge".into(), "--update-channel".into(), "dev".into()]).is_err());
+        let stdin_apply = parse(&["teeforge".into(), "--target-apply".into(), "-".into()]).unwrap();
+        assert_eq!(stdin_apply.target_apply, Some(PathBuf::from("-")));
     }
 }

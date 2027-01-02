@@ -11,7 +11,6 @@ export const CONFIG = DATA_DIR + '/config.conf';
 // v0.8.0 起二进制由安装脚本扁平化到 runtime/ 根，WebUI 必须调用同一路径。
 // Since v0.8.0 the installer flattens binaries into runtime/; the WebUI must use that path.
 export const TEEFORGE = MODDIR + '/runtime/teeforge';
-export const SELECTION_FILE = DATA_DIR + '/target-selection.json';
 
 export interface ExecResult {
   code: number;
@@ -47,6 +46,8 @@ export function canSpawn(): boolean {
   return typeof host()?.spawn === 'function';
 }
 
+let callbackSeq = 0;
+
 export function exec(command: string, options = '{}'): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
     const bridge = host();
@@ -54,7 +55,7 @@ export function exec(command: string, options = '{}'): Promise<ExecResult> {
       reject(new Error('KernelSU bridge unavailable'));
       return;
     }
-    const callback = `tf_cb_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const callback = `tf_cb_${Date.now()}_${++callbackSeq}`;
     (window as unknown as Record<string, unknown>)[callback] = (
       code: number,
       stdout: string,

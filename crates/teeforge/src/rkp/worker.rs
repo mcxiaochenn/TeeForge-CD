@@ -31,12 +31,19 @@ const MAX_REPLY_BYTES: usize = 96 * 1024;
 const VENDOR_LIBRARY_PATH: &str =
     "/system/lib64:/vendor/lib64:/odm/lib64:/vendor/lib64/hw:/odm/lib64/hw";
 
+fn worker_fail(code: &'static str, message: impl Into<String>) -> TfError {
+    TfError::staged("ta", code, message)
+}
+
 pub(crate) fn sign(tmp_root: &Path, request: &[u8]) -> Result<RawFrame> {
     let directory = unique_dir(tmp_root)?;
     let result = (|| {
         write_private(&directory.join("request.bin"), request)?;
         let executable = env::current_exe().map_err(|error| {
-            TfError::new(format!("无法定位当前可执行文件 [current_exe]: {error}"))
+            worker_fail(
+                "worker_failed",
+                format!("无法定位当前可执行文件 [current_exe]: {error}"),
+            )
         })?;
         let mut command = Command::new(&executable);
         command
@@ -49,14 +56,18 @@ pub(crate) fn sign(tmp_root: &Path, request: &[u8]) -> Result<RawFrame> {
             TIMEOUT,
             4096,
             "设备端 RKP 调用 [device RKP call]",
-        )?;
+        )
+        .map_err(|error| worker_fail("worker_failed", error.to_string()))?;
         if !output.status.success() {
-            return Err(TfError::new(format!(
-                "RKP worker 退出码 {}，厂商 ABI 可能不兼容 [worker exit {}; vendor ABI may be incompatible]{}",
-                output.status.code().unwrap_or(128),
-                output.status.code().unwrap_or(128),
-                stderr_detail(&output.stderr)
-            )));
+            let code = output.status.code().unwrap_or(128);
+            let detail = stderr_detail(&output.stderr);
+            return Err(worker_fail(
+                "worker_crashed",
+                format!(
+                    "RKP worker 退出码 {code}，厂商 ABI 可能不兼容 [worker exit {code}; vendor ABI may be incompatible]{detail}"
+                ),
+            )
+            .with_raw(json!({ "exit_code": code })));
         }
         let reply = read_bounded(&directory.join("reply.json"), MAX_REPLY_BYTES)?;
         parse_reply(&reply)
@@ -83,10 +94,14 @@ pub(crate) fn execute(directory: &Path) -> Result<()> {
             "head_hex": protocol::head_hex(&frame.bytes),
             "frame": STANDARD.encode(&frame.bytes),
         }),
-        Err(error) => json!({ "ok": false, "error": describe(&error) }),
+        Err(error) => json!({ "ok": false, "error": crate::json::error_value(&error) }),
     };
-    let encoded = serde_json::to_vec(&reply)
-        .map_err(|error| TfError::new(format!("编码 worker 回执失败 [encode reply]: {error}")))?;
+    let encoded = serde_json::to_vec(&reply).map_err(|error| {
+        worker_fail(
+            "reply_encode",
+            format!("编码 worker 回执失败 [encode reply]: {error}"),
+        )
+    })?;
     write_private(&directory.join("reply.json"), &encoded)
 }
 
@@ -167,46 +182,40 @@ pub(crate) fn execute_probe(directory: &Path, index: usize) -> Result<()> {
     })();
     let reply = match result {
         Ok(value) => value,
-        Err(error) => json!({ "ok": false, "error": describe(&error) }),
+        Err(error) => json!({ "ok": false, "error": crate::json::error_value(&error) }),
     };
-    let encoded = serde_json::to_vec(&reply)
-        .map_err(|error| TfError::new(format!("编码探测回执失败 [encode probe]: {error}")))?;
+    let encoded = serde_json::to_vec(&reply).map_err(|error| {
+        worker_fail(
+            "reply_encode",
+            format!("编码探测回执失败 [encode probe]: {error}"),
+        )
+    })?;
     write_private(&directory.join("probe.json"), &encoded)
 }
 
-/// 把 `TfError` 拆成可跨进程传输的对象。
-fn describe(error: &TfError) -> Value {
-    let mut payload = json!({ "message": error.message() });
-    if let Some(value) = error.stage() {
-        payload["stage"] = json!(value);
-    }
-    if let Some(value) = error.code() {
-        payload["code"] = json!(value);
-    }
-    if let Some(value) = error.hint() {
-        payload["hint"] = json!(value);
-    }
-    if let Some(value) = error.raw() {
-        payload["raw"] = value.clone();
-    }
-    payload
-}
-
 fn parse_reply(bytes: &[u8]) -> Result<RawFrame> {
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|error| TfError::new(format!("解析 worker 回执失败 [decode reply]: {error}")))?;
+    let value: Value = serde_json::from_slice(bytes).map_err(|error| {
+        worker_fail(
+            "reply_invalid",
+            format!("解析 worker 回执失败 [decode reply]: {error}"),
+        )
+    })?;
     if value.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(restore_error(value.get("error")));
     }
     let frame = value
         .get("frame")
         .and_then(Value::as_str)
-        .ok_or_else(|| TfError::new("worker 回执缺少 frame [missing frame]"))?;
-    let decoded = STANDARD
-        .decode(frame)
-        .map_err(|_| TfError::new("worker 回执 frame 解码失败 [frame decode failed]"))?;
+        .ok_or_else(|| worker_fail("reply_invalid", "worker 回执缺少 frame [missing frame]"))?;
+    let decoded = STANDARD.decode(frame).map_err(|_| {
+        worker_fail(
+            "reply_invalid",
+            "worker 回执 frame 解码失败 [frame decode failed]",
+        )
+    })?;
     if decoded.len() > protocol::BUFFER_SIZE {
-        return Err(TfError::new(
+        return Err(worker_fail(
+            "reply_invalid",
             "worker 回执超过 TA 缓冲区 [reply exceeds TA buffer]",
         ));
     }
@@ -220,14 +229,14 @@ fn parse_reply(bytes: &[u8]) -> Result<RawFrame> {
 /// 还原子进程错误；兼容旧版纯字符串回执。
 fn restore_error(value: Option<&Value>) -> TfError {
     let Some(value) = value else {
-        return TfError::new("worker 回执缺少错误信息 [missing error]");
+        return worker_fail("reply_invalid", "worker 回执缺少错误信息 [missing error]");
     };
     if let Some(text) = value.as_str() {
-        return TfError::new(text.to_owned());
+        return worker_fail("worker_error", text);
     }
     let text = |key: &str| value.get(key).and_then(Value::as_str);
     TfError::from_parts(
-        text("stage"),
+        text("stage").or(Some("ta")),
         text("code").map(str::to_owned),
         text("message").unwrap_or("未知错误 [unknown error]"),
         text("hint").map(str::to_owned),
@@ -238,34 +247,43 @@ fn restore_error(value: Option<&Value>) -> TfError {
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     use std::io::Read;
     let metadata = fs::symlink_metadata(path).map_err(|error| {
-        TfError::new(format!(
-            "读取 {} 失败 [read failed]: {error}",
-            path.display()
-        ))
+        worker_fail(
+            "reply_unreadable",
+            format!("读取 {} 失败 [read failed]: {error}", path.display()),
+        )
     })?;
     if !metadata.is_file() {
-        return Err(TfError::new(format!(
-            "{} 不是普通文件 [not a regular file]",
-            path.display()
-        )));
+        return Err(worker_fail(
+            "reply_unreadable",
+            format!("{} 不是普通文件 [not a regular file]", path.display()),
+        ));
     }
-    let file = fs::File::open(path)?;
+    let file = fs::File::open(path).map_err(|error| {
+        worker_fail(
+            "reply_unreadable",
+            format!("打开 {} 失败 [open failed]: {error}", path.display()),
+        )
+    })?;
     let mut bytes = Vec::new();
-    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    file.take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            worker_fail(
+                "reply_unreadable",
+                format!("读取 {} 失败 [read failed]: {error}", path.display()),
+            )
+        })?;
     if bytes.len() > limit {
-        return Err(TfError::new(format!(
-            "{} 超出 {} 字节限制 [exceeds limit]",
-            path.display(),
-            limit
-        )));
+        return Err(worker_fail(
+            "reply_invalid",
+            format!("{} 超出 {} 字节限制 [exceeds limit]", path.display(), limit),
+        ));
     }
     Ok(bytes)
 }
 
 fn stderr_detail(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let summary = normalized.chars().take(200).collect::<String>();
+    let summary = process::stderr_summary_bounded(stderr, 200);
     if summary.is_empty() {
         String::new()
     } else {

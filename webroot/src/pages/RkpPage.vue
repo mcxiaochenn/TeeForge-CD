@@ -29,7 +29,6 @@ const supported = computed(() => status.value?.supported ?? false);
 const rows = computed(() => {
   const data = status.value;
   if (!data) return [];
-  const yes = t('common.yes');
   const no = t('common.no');
   return [
     { label: t('rkp.row.platform'), value: `${data.platform.os}/${data.platform.arch}` },
@@ -254,21 +253,21 @@ onMounted(load);
       </SectionCard>
     </template>
 
-    <AppSheet v-model:open="confirmOpen" :title="t('rkp.confirm.title')">
+    <AppSheet :open="confirmOpen" :title="t('rkp.confirm.title')" @update:open="value => { if (!busy) confirmOpen = value; }">
       <p class="text-sm leading-relaxed text-muted">{{ t('rkp.confirm.body') }}</p>
       <template #footer>
         <div class="flex justify-end gap-2">
-          <AppButton variant="ghost" @click="confirmOpen = false">{{ t('common.cancel') }}</AppButton>
+          <AppButton variant="ghost" :disabled="busy" @click="confirmOpen = false">{{ t('common.cancel') }}</AppButton>
           <AppButton :loading="busy" @click="issue">{{ t('common.confirm') }}</AppButton>
         </div>
       </template>
     </AppSheet>
 
-    <AppSheet v-model:open="deleteOpen" :title="t('rkp.delete.title')">
+    <AppSheet :open="deleteOpen" :title="t('rkp.delete.title')" @update:open="value => { if (!busy) deleteOpen = value; }">
       <p class="text-sm leading-relaxed text-muted">{{ t('rkp.delete.body') }}</p>
       <template #footer>
         <div class="flex justify-end gap-2">
-          <AppButton variant="ghost" @click="deleteOpen = false">{{ t('common.cancel') }}</AppButton>
+          <AppButton variant="ghost" :disabled="busy" @click="deleteOpen = false">{{ t('common.cancel') }}</AppButton>
           <AppButton variant="danger" :loading="busy" @click="removeArtifacts">{{ t('common.delete') }}</AppButton>
         </div>
       </template>

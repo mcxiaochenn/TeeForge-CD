@@ -20,47 +20,81 @@ pub(crate) struct PreservedMetadata {
 
 impl PreservedMetadata {
     pub(crate) fn read(path: &Path) -> Result<Self> {
-        let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_file() {
-            return Err(TfError::new(
-                "OMK 配置必须是普通文件 [OMK config must be a regular file]",
-            ));
-        }
         #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(target_os = "android")]
-        let selinux = {
-            use std::os::fd::AsRawFd;
-            let source = fs::File::open(path)?;
-            let mut label = vec![0u8; 4096];
-            // 文件句柄和缓冲区在调用期间有效；失败时不替换文件。
-            // The descriptor and buffer remain valid; failure prevents replacement.
-            let size = unsafe {
-                libc::fgetxattr(
-                    source.as_raw_fd(),
-                    c"security.selinux".as_ptr(),
-                    label.as_mut_ptr().cast(),
-                    label.len(),
-                )
-            };
-            if size < 0 {
-                return Err(std::io::Error::last_os_error().into());
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            // 单次 O_NOFOLLOW 打开文件，通过同一 fd 读取元信息与 SELinux 标签，消除 TOCTOU。
+            // Open once with O_NOFOLLOW and inspect fstat/fgetxattr on the same fd to avoid TOCTOU.
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|error| {
+                    if error.raw_os_error() == Some(libc::ELOOP) {
+                        TfError::new(format!(
+                            "目标路径必须是普通文件，不能是符号链接 [Target must be a regular file, not a symlink]: {}",
+                            path.display()
+                        ))
+                    } else {
+                        TfError::from(error).context(path.display())
+                    }
+                })?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(TfError::new(format!(
+                    "目标路径必须是普通文件 [Target must be a regular file]: {}",
+                    path.display()
+                )));
             }
-            label.truncate(size as usize);
-            label
-        };
-        Ok(Self {
-            #[cfg(unix)]
-            uid: metadata.uid(),
-            #[cfg(unix)]
-            gid: metadata.gid(),
-            #[cfg(unix)]
-            mode: metadata.mode() & 0o7777,
-            #[cfg(not(unix))]
-            readonly: metadata.permissions().readonly(),
             #[cfg(target_os = "android")]
-            selinux,
-        })
+            let selinux = {
+                use std::os::fd::AsRawFd;
+                let mut label = vec![0u8; 4096];
+                // 文件句柄和缓冲区在调用期间有效；失败时不替换文件。
+                // The descriptor and buffer remain valid; failure prevents replacement.
+                let size = unsafe {
+                    libc::fgetxattr(
+                        file.as_raw_fd(),
+                        c"security.selinux".as_ptr(),
+                        label.as_mut_ptr().cast(),
+                        label.len(),
+                    )
+                };
+                if size < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let size = usize::try_from(size).map_err(|_| {
+                    TfError::new("SELinux 标签长度无效 [Invalid SELinux label size]")
+                })?;
+                if size > label.len() {
+                    return Err(TfError::new(
+                        "SELinux 标签超出缓冲区上限 [SELinux label exceeds buffer limit]",
+                    ));
+                }
+                label.truncate(size);
+                label
+            };
+            Ok(Self {
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+                mode: metadata.mode() & 0o7777,
+                #[cfg(target_os = "android")]
+                selinux,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let metadata = fs::symlink_metadata(path)?;
+            if !metadata.is_file() {
+                return Err(TfError::new(format!(
+                    "目标路径必须是普通文件 [Target must be a regular file]: {}",
+                    path.display()
+                )));
+            }
+            Ok(Self {
+                readonly: metadata.permissions().readonly(),
+            })
+        }
     }
 
     fn apply(&self, file: &fs::File) -> Result<()> {
@@ -130,6 +164,7 @@ pub(crate) fn write_preserved(
             file.sync_all()?;
             drop(file);
             fs::rename(&temporary, path)?;
+            sync_parent_dir(path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -138,8 +173,37 @@ pub(crate) fn write_preserved(
         return result;
     }
     Err(TfError::new(
-        "无法创建 OMK 临时文件 [Cannot create OMK temporary file]",
+        "无法创建保留元数据的临时文件 [Cannot create temporary file with preserved metadata]",
     ))
+}
+
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir =
+            fs::File::open(dir_path).map_err(|e| TfError::from(e).context(dir_path.display()))?;
+        if let Err(error) = dir.sync_all() {
+            // 部分虚拟文件系统不支持目录 fsync，忽略 EINVAL/EROFS/EBADF。
+            // Some virtual filesystems do not support directory fsync.
+            if !matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::EROFS | libc::EBADF)
+            ) {
+                return Err(TfError::from(error).context(dir_path.display()));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -198,6 +262,7 @@ fn write_with_mode(path: &Path, data: &[u8], private: bool) -> Result<()> {
             file.sync_all()?;
             drop(file);
             fs::rename(&temporary, path).map_err(|e| TfError::from(e).context(path.display()))?;
+            sync_parent_dir(path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -269,6 +334,32 @@ mod tests {
         assert_eq!(fs::read(&path)?, b"new");
         assert_eq!(fs::read(dir.join("value.txt.bak"))?, b"old");
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserved_metadata_rejects_symlink_and_directory_with_generic_message() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("teeforge-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let target = dir.join("real.conf");
+        let link = dir.join("link.conf");
+        fs::write(&target, b"debug=1\n")?;
+        symlink(&target, &link)?;
+
+        let link_err = PreservedMetadata::read(&link)
+            .expect_err("symlink must be rejected")
+            .to_string();
+        assert!(!link_err.contains("OMK"), "{link_err}");
+
+        let dir_err = PreservedMetadata::read(&dir)
+            .expect_err("directory must be rejected")
+            .to_string();
+        assert!(!dir_err.contains("OMK"), "{dir_err}");
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

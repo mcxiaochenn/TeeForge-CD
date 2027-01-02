@@ -15,7 +15,7 @@
 //! 每个变体在独立子进程里执行，崩溃只会丢失该组结果。
 //! Probe variants run one per child process, so a crash only loses that variant.
 
-use crate::error::Result;
+use crate::error::{Result, TfError};
 use crate::rkp::protocol::BUFFER_SIZE;
 
 /// 原始响应缓冲区与 `send_cmd` 返回码。
@@ -196,24 +196,30 @@ pub(crate) const PROBES: [(&str, CallOptions); 8] = [
     not(all(target_os = "android", target_arch = "aarch64")),
     allow(dead_code)
 )]
-pub(crate) fn frame_request(request: &[u8], frame: RequestFrame) -> Vec<u8> {
+pub(crate) fn frame_request(request: &[u8], frame: RequestFrame) -> Result<Vec<u8>> {
     let Some((command, payload)) = request.split_at_checked(4) else {
-        return request.to_vec();
+        return Ok(request.to_vec());
     };
-    let length = payload.len().to_le_bytes();
+    let length = u32::try_from(payload.len()).map_err(|_| {
+        TfError::staged(
+            "frame",
+            "request_too_large",
+            "请求负载超过 u32 长度上限 [request payload exceeds u32]",
+        )
+    })?;
     match frame {
-        RequestFrame::Plain => request.to_vec(),
+        RequestFrame::Plain => Ok(request.to_vec()),
         RequestFrame::LengthBe => {
             let mut out = command.to_vec();
-            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(&length.to_be_bytes());
             out.extend_from_slice(payload);
-            out
+            Ok(out)
         }
         RequestFrame::LengthLe => {
             let mut out = command.to_vec();
-            out.extend_from_slice(&length);
+            out.extend_from_slice(&length.to_le_bytes());
             out.extend_from_slice(payload);
-            out
+            Ok(out)
         }
     }
 }
@@ -262,14 +268,22 @@ mod imp {
         object: Vec<u128>,
         destructor: Destructor,
         send: SendCommand,
+        /// 必须留在 Session 中直至 `Drop::drop` 结束；Rust 保证先运行 `Drop::drop` 再析构字段，
+        /// 因此 `destructor` 与 `send` 原始函数指针在调用期间始终指向已加载库。
+        /// Must stay in `Session` until `Drop::drop` completes; Rust drops fields after `Drop::drop`,
+        /// keeping `destructor`/`send` function pointers valid for the lifetime of `Session`.
         _library: Library,
     }
 
     fn fail(message: impl Into<String>) -> TfError {
-        TfError::new(format!(
-            "厂商 KeymasterUtils [vendor KeymasterUtils]: {}",
-            message.into()
-        ))
+        TfError::staged(
+            "ta",
+            "abi",
+            format!(
+                "厂商 KeymasterUtils [vendor KeymasterUtils]: {}",
+                message.into()
+            ),
+        )
     }
 
     impl Session {
@@ -311,9 +325,8 @@ mod imp {
             })
         }
 
-        fn call(&mut self, request: &[u8], options: CallOptions) -> CallResult {
-            let sent = frame_request(request, options.frame);
-            let mut request = sent;
+        fn call(&mut self, request: &[u8], options: CallOptions) -> Result<CallResult> {
+            let mut request = frame_request(request, options.frame)?;
             let capacity = options.buffer_len.min(BUFFER_SIZE).max(16);
             let mut response = vec![0u8; capacity];
             match options.buffer {
@@ -322,9 +335,15 @@ mod imp {
                 }
                 BufferInit::Zero => {}
                 BufferInit::Capacity => {
-                    response[..4].copy_from_slice(&(capacity as u32).to_le_bytes());
+                    let cap_u32 = u32::try_from(capacity)
+                        .map_err(|_| fail("响应缓冲区长度超出 u32 [buffer exceeds u32]"))?;
+                    response[..4].copy_from_slice(&cap_u32.to_le_bytes());
                 }
             }
+            let req_len = u32::try_from(request.len())
+                .map_err(|_| fail("请求长度超出 u32 [request exceeds u32]"))?;
+            let resp_len = u32::try_from(response.len())
+                .map_err(|_| fail("响应缓冲区长度超出 u32 [response exceeds u32]"))?;
             let before = request[..request.len().min(OBSERVE_BYTES)].to_vec();
             // SAFETY: 实例存活，两块可写缓冲区在同步调用期间有效且长度匹配。
             // SAFETY: live instance, disjoint buffers valid for the synchronous call.
@@ -332,22 +351,22 @@ mod imp {
                 (self.send)(
                     self.object.as_mut_ptr().cast(),
                     request.as_mut_ptr().cast(),
-                    request.len() as u32,
+                    req_len,
                     response.as_mut_ptr().cast(),
-                    response.len() as u32,
+                    resp_len,
                 )
             };
             let after = request[..request.len().min(OBSERVE_BYTES)].to_vec();
-            CallResult {
+            Ok(CallResult {
                 status,
                 response,
                 request_before: before,
                 request_after: after,
-            }
+            })
         }
 
         fn request(&mut self, request: &[u8]) -> Result<RawFrame> {
-            let result = self.call(request, CallOptions::default());
+            let result = self.call(request, CallOptions::default())?;
             if result.status != 0 {
                 return Err(crate::rkp::explain::status_error(result.status));
             }
@@ -386,7 +405,7 @@ mod imp {
     }
 
     pub(super) fn probe(bytes: &[u8], options: CallOptions) -> Result<CallResult> {
-        Ok(Session::open(options.level, options.object_size)?.call(bytes, options))
+        Session::open(options.level, options.object_size)?.call(bytes, options)
     }
 }
 
@@ -396,13 +415,17 @@ mod imp {
     use crate::rkp::ta::{CallOptions, CallResult, RawFrame};
 
     pub(super) fn request(_bytes: &[u8]) -> Result<RawFrame> {
-        Err(TfError::new(
+        Err(TfError::staged(
+            "prerequisite",
+            "arch",
             "设备端 RKP 只能由 Android arm64 触发 [device RKP requires Android arm64]",
         ))
     }
 
     pub(super) fn probe(_bytes: &[u8], _options: CallOptions) -> Result<CallResult> {
-        Err(TfError::new(
+        Err(TfError::staged(
+            "prerequisite",
+            "arch",
             "设备端 RKP 只能由 Android arm64 触发 [device RKP requires Android arm64]",
         ))
     }
@@ -425,7 +448,7 @@ mod tests {
     fn plain_frame_keeps_bytes() {
         let request = [0x22, 0x31, 0x00, 0x00, 0xa1, 0x01];
         assert_eq!(
-            frame_request(&request, RequestFrame::Plain),
+            frame_request(&request, RequestFrame::Plain).unwrap(),
             request.to_vec()
         );
     }
@@ -433,9 +456,20 @@ mod tests {
     #[test]
     fn length_prefix_is_inserted_after_command() {
         let request = [0x22, 0x31, 0x00, 0x00, 0xa1, 0x01];
-        let framed = frame_request(&request, RequestFrame::LengthBe);
+        let framed = frame_request(&request, RequestFrame::LengthBe).unwrap();
+        assert_eq!(framed.len(), 10);
         assert_eq!(&framed[..4], &[0x22, 0x31, 0x00, 0x00]);
         assert_eq!(&framed[4..8], &[0, 0, 0, 2]);
+        assert_eq!(&framed[8..], &[0xa1, 0x01]);
+    }
+
+    #[test]
+    fn length_le_prefix_is_four_bytes_after_command() {
+        let request = [0x22, 0x31, 0x00, 0x00, 0xa1, 0x01];
+        let framed = frame_request(&request, RequestFrame::LengthLe).unwrap();
+        assert_eq!(framed.len(), 10);
+        assert_eq!(&framed[..4], &[0x22, 0x31, 0x00, 0x00]);
+        assert_eq!(&framed[4..8], &[2, 0, 0, 0]);
         assert_eq!(&framed[8..], &[0xa1, 0x01]);
     }
 

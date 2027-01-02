@@ -64,7 +64,10 @@ if [ "$SET_E_ACTIVE" = "1" ]; then
 fi
 
 # 结果汇总 Summary
-if [ "$FAIL_COUNT" -eq 0 ]; then
+if [ "$TOTAL" -eq 0 ]; then
+    ui_print "  !! 校验文件为空 [.sha256 is empty] !!"
+    return 1 2>/dev/null || exit 1
+elif [ "$FAIL_COUNT" -eq 0 ]; then
     ui_print "  校验通过 [Verified]: $TOTAL 个文件 [files] ✓"
     return 0 2>/dev/null || exit 0
 else

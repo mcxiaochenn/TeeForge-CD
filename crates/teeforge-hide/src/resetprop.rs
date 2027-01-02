@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -6,6 +7,22 @@ const CANDIDATES: &[&str] = &[
     "/data/adb/ap/bin/resetprop",
     "/data/adb/magisk/resetprop",
 ];
+
+/// `resetprop` 执行错误分类：区分工具不可用（缺失/无法启动）与单条属性操作失败。
+/// Classifies `resetprop` errors between tool unavailability and per-property failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecError {
+    Unavailable(String),
+    Failed(String),
+}
+
+impl fmt::Display for ExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(msg) | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
 
 pub struct Dump {
     pub entries: Vec<(String, String)>,
@@ -21,6 +38,16 @@ pub fn find_tool() -> PathBuf {
         }
     }
     PathBuf::from("resetprop")
+}
+
+/// 判断给定 `resetprop` 路径是否存在于文件系统或 `PATH` 中。
+/// Check whether the resolved `resetprop` binary exists directly or on `PATH`.
+pub fn tool_exists(tool: &Path) -> bool {
+    if tool.components().count() > 1 {
+        return tool.is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
 }
 
 /// 读取属性基线。`getprop` 优先：格式固定、不依赖各 root 管理器的 resetprop 实现。
@@ -121,27 +148,33 @@ pub fn parse_dump(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn set(tool: &Path, name: &str, value: &str) -> Result<(), String> {
+pub fn set(tool: &Path, name: &str, value: &str) -> Result<(), ExecError> {
     match run(tool, &["-n", name, value]) {
         Ok(()) => Ok(()),
+        // 工具本身无法启动时直接返回 Unavailable，不再无意义重试不带 -n。
+        // Return Unavailable immediately when the binary cannot spawn; never retry without -n.
+        Err(error @ ExecError::Unavailable(_)) => Err(error),
         // 部分 resetprop 不接受 -n；不带该参数时 ro. 属性仍直接写属性区。
         // Some builds reject -n; without it ro. properties are still written directly.
-        Err(with_flag) => match run(tool, &[name, value]) {
+        Err(ExecError::Failed(with_flag)) => match run(tool, &[name, value]) {
             Ok(()) => Ok(()),
-            Err(without_flag) => Err(format!("带 -n: {with_flag}；不带 -n: {without_flag}")),
+            Err(error @ ExecError::Unavailable(_)) => Err(error),
+            Err(ExecError::Failed(without_flag)) => Err(ExecError::Failed(format!(
+                "带 -n: {with_flag}；不带 -n: {without_flag}"
+            ))),
         },
     }
 }
 
-pub fn delete(tool: &Path, name: &str) -> Result<(), String> {
+pub fn delete(tool: &Path, name: &str) -> Result<(), ExecError> {
     run(tool, &["--delete", name])
 }
 
-fn run(tool: &Path, args: &[&str]) -> Result<(), String> {
+fn run(tool: &Path, args: &[&str]) -> Result<(), ExecError> {
     let output = Command::new(tool)
         .args(args)
         .output()
-        .map_err(|error| format!("无法执行 {}: {error}", tool.display()))?;
+        .map_err(|error| ExecError::Unavailable(format!("无法执行 {}: {error}", tool.display())))?;
     if output.status.success() {
         return Ok(());
     }
@@ -152,11 +185,11 @@ fn run(tool: &Path, args: &[&str]) -> Result<(), String> {
     } else {
         format!(": {}", detail.chars().take(160).collect::<String>())
     };
-    Err(format!(
+    Err(ExecError::Failed(format!(
         "退出码 {} [exit code {}]{detail}",
         output.status.code().unwrap_or(128),
         output.status.code().unwrap_or(128)
-    ))
+    )))
 }
 
 #[cfg(test)]
@@ -203,9 +236,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_tool_reports_spawn_failure() {
-        let error = run(Path::new("teeforge-resetprop-does-not-exist"), &["a", "b"])
-            .expect_err("missing tool must fail");
-        assert!(error.contains("无法执行"));
+    fn missing_tool_reports_unavailable_without_retrying() {
+        let missing = Path::new("teeforge-resetprop-does-not-exist");
+        assert!(!tool_exists(missing));
+        let error = set(missing, "a", "b").expect_err("missing tool must fail");
+        assert!(matches!(error, ExecError::Unavailable(_)));
+        let text = error.to_string();
+        assert!(text.contains("无法执行"), "{text}");
+        assert!(!text.contains("不带 -n"), "{text}");
     }
 }

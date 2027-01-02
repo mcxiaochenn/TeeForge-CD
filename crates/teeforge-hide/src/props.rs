@@ -243,6 +243,7 @@ pub struct Outcome {
     pub removed: usize,
     pub absent: usize,
     pub failures: Vec<String>,
+    pub tool_unavailable: Option<String>,
 }
 
 pub fn plan(config: &HideConfig, dump: &[(String, String)]) -> Plan {
@@ -371,7 +372,15 @@ impl Plan {
                         );
                     }
                 }
-                Err(error) => {
+                Err(resetprop::ExecError::Unavailable(error)) => {
+                    outcome.failed += 1;
+                    outcome
+                        .failures
+                        .push(format!("{}: {error}", assignment.name));
+                    outcome.tool_unavailable = Some(error);
+                    return outcome;
+                }
+                Err(resetprop::ExecError::Failed(error)) => {
                     outcome.failed += 1;
                     outcome
                         .failures
@@ -387,7 +396,13 @@ impl Plan {
                         log(Level::Debug, format!("删除 [delete] {name}"));
                     }
                 }
-                Err(error) => {
+                Err(resetprop::ExecError::Unavailable(error)) => {
+                    outcome.failed += 1;
+                    outcome.failures.push(format!("{name}: {error}"));
+                    outcome.tool_unavailable = Some(error);
+                    return outcome;
+                }
+                Err(resetprop::ExecError::Failed(error)) => {
                     outcome.failed += 1;
                     outcome.failures.push(format!("{name}: {error}"));
                 }

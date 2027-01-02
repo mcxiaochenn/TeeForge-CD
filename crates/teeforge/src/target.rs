@@ -145,14 +145,16 @@ fn render_target_file(text: &str, packages: &[PackageRecord]) -> Result<String> 
 
     let (outside, legacy_generated) = if let (Some(begin), Some(end)) = (begin.first(), end.first())
     {
-        let mut outside = Vec::with_capacity(lines.len().saturating_sub(end - begin + 1));
-        outside.extend(lines[..*begin].iter().cloned());
-        outside.extend(lines[*end + 1..].iter().cloned());
-        // 区块后的第一个空行是本工具生成的分隔符；先移除再统一补回，保证重复执行幂等。
-        // The first blank after the block is our separator; remove and re-add it canonically.
-        if outside.first().is_some_and(String::is_empty) {
-            outside.remove(0);
+        let before = &lines[..*begin];
+        let mut after = &lines[*end + 1..];
+        // 区块后的第一个空行是本工具生成的分隔符；只移除 TARGET_END 之后的首个空行，不误删头部用户空行。
+        // Remove only our separator blank line immediately after TARGET_END, preserving leading user lines.
+        if after.first().is_some_and(String::is_empty) {
+            after = &after[1..];
         }
+        let mut outside = Vec::with_capacity(before.len() + after.len());
+        outside.extend(before.iter().cloned());
+        outside.extend(after.iter().cloned());
         (outside, false)
     } else {
         let legacy_generated = lines.iter().all(|line| {
@@ -496,10 +498,19 @@ impl GenerateOutcome {
     }
 }
 
-fn generate_with(
+enum PlannedGenerate {
+    SkippedNoBackend,
+    Ready {
+        package_count: usize,
+        updates: Vec<PendingUpdate>,
+    },
+}
+
+fn plan_generate(
     config: &Config,
+    selection_override: Option<&HashSet<String>>,
     list_packages: impl FnOnce() -> Result<String>,
-) -> Result<GenerateOutcome> {
+) -> Result<PlannedGenerate> {
     let target_active = config
         .target_txt
         .parent()
@@ -523,7 +534,7 @@ fn generate_with(
         false
     };
     if !target_active && !teesim_active && !omk_active {
-        return Ok(GenerateOutcome::SkippedNoBackend);
+        return Ok(PlannedGenerate::SkippedNoBackend);
     }
     let backend_count =
         usize::from(target_active) + usize::from(teesim_active) + usize::from(omk_active);
@@ -538,7 +549,7 @@ fn generate_with(
         "正在获取已安装包列表，最多等待 12 秒... [Listing installed packages; timeout: 12s]",
     );
     let text = list_packages()?;
-    let packages = apply_target_mode(config, parse_user_packages(&text)?)?;
+    let packages = apply_target_mode(config, parse_user_packages(&text)?, selection_override)?;
     logging::log(
         Level::Info,
         format!(
@@ -597,6 +608,20 @@ fn generate_with(
         update.metadata = Some(metadata);
         updates.push(update);
     }
+    Ok(PlannedGenerate::Ready {
+        package_count: packages.len(),
+        updates,
+    })
+}
+
+fn commit_planned(planned: PlannedGenerate) -> Result<GenerateOutcome> {
+    let PlannedGenerate::Ready {
+        package_count,
+        updates,
+    } = planned
+    else {
+        return Ok(GenerateOutcome::SkippedNoBackend);
+    };
     let changed = updates.iter().filter(|update| update.changed()).count();
     commit_updates(&updates)?;
     for update in &updates {
@@ -609,15 +634,23 @@ fn generate_with(
     }
     if changed == 0 {
         Ok(GenerateOutcome::Unchanged {
-            package_count: packages.len(),
+            package_count,
             backend_count: updates.len(),
         })
     } else {
         Ok(GenerateOutcome::Updated {
-            package_count: packages.len(),
+            package_count,
             backend_count: changed,
         })
     }
+}
+
+fn generate_with(
+    config: &Config,
+    list_packages: impl FnOnce() -> Result<String>,
+) -> Result<GenerateOutcome> {
+    let planned = plan_generate(config, None, list_packages)?;
+    commit_planned(planned)
 }
 
 pub(crate) fn generate(config: &Config) -> Result<GenerateOutcome> {
@@ -696,18 +729,30 @@ fn list_installed_packages_inner() -> Result<String> {
 }
 
 /// manual 模式只保留选择集合中的包；集合缺失时拒绝写入，避免清空目标列表。
-fn apply_target_mode(config: &Config, packages: Vec<PackageRecord>) -> Result<Vec<PackageRecord>> {
+fn apply_target_mode(
+    config: &Config,
+    packages: Vec<PackageRecord>,
+    selection_override: Option<&HashSet<String>>,
+) -> Result<Vec<PackageRecord>> {
     if config.target_mode != TargetMode::Manual {
         return Ok(packages);
     }
-    let Some(selection) = read_selection(config)? else {
-        return Err(TfError::staged(
-            "target",
-            "selection_missing",
-            "手动模式缺少选择集合，请重新应用目标作用域 [manual selection missing]",
-        )
-        .with_hint("target.error.selection_missing")
-        .with_raw(json!({ "path": config.target_selection.display().to_string() })));
+    let owned_selection;
+    let selection = match selection_override {
+        Some(selection) => selection,
+        None => {
+            let Some(loaded) = read_selection(config)? else {
+                return Err(TfError::staged(
+                    "target",
+                    "selection_missing",
+                    "手动模式缺少选择集合，请重新应用目标作用域 [manual selection missing]",
+                )
+                .with_hint("target.error.selection_missing")
+                .with_raw(json!({ "path": config.target_selection.display().to_string() })));
+            };
+            owned_selection = loaded;
+            &owned_selection
+        }
     };
     let installed = packages
         .iter()
@@ -736,35 +781,117 @@ fn apply_target_mode(config: &Config, packages: Vec<PackageRecord>) -> Result<Ve
         .collect())
 }
 
+/// 严格解析选择集合 JSON：接受 `["pkg"]` 或 `{"packages":["pkg"]}`，拒绝缺失/非数组字段与非法包名。
+/// Strictly parse selection JSON: accepts `["pkg"]` or `{"packages":["pkg"]}` and rejects missing/invalid fields.
+pub(crate) fn parse_selection_json(text: &str, path: Option<&Path>) -> Result<Vec<String>> {
+    let with_path = |error: TfError| match path {
+        Some(path) => error.with_raw(json!({ "path": path.display().to_string() })),
+        None => error,
+    };
+    let value = serde_json::from_str::<Value>(text).map_err(|error| {
+        with_path(TfError::staged(
+            "target",
+            "selection_invalid",
+            format!("选择集合不是合法 JSON [selection is not valid JSON]: {error}"),
+        ))
+    })?;
+    let array = match &value {
+        Value::Array(items) => items,
+        Value::Object(map) => map
+            .get("packages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                with_path(TfError::staged(
+                    "target",
+                    "selection_invalid",
+                    "选择集合缺少 packages 数组 [missing packages array]",
+                ))
+            })?,
+        _ => {
+            return Err(with_path(TfError::staged(
+                "target",
+                "selection_invalid",
+                "选择集合必须是 JSON 数组或含 packages 字段的对象 [expected JSON array or object with packages]",
+            )));
+        }
+    };
+    let mut names = Vec::with_capacity(array.len());
+    for item in array {
+        let Some(name) = item.as_str() else {
+            return Err(with_path(TfError::staged(
+                "target",
+                "selection_invalid",
+                "选择集合包含非字符串包名 [selection contains non-string entry]",
+            )));
+        };
+        if !valid_package_name(name) {
+            return Err(with_path(TfError::staged(
+                "target",
+                "invalid_package",
+                format!("包名非法 [invalid package name]: {name}"),
+            )));
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+/// 从文件路径或 `-`（stdin）读取选择集合，供 `--target-apply` 使用。
+pub(crate) fn read_selection_input(path: &Path) -> Result<Vec<String>> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    let read_result = if path == Path::new("-") {
+        std::io::stdin()
+            .take((MAX_PACKAGE_LIST_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+    } else {
+        fs::File::open(path).and_then(|file| {
+            file.take((MAX_PACKAGE_LIST_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+        })
+    };
+    read_result.map_err(|error| {
+        TfError::staged(
+            "target",
+            "selection_unreadable",
+            format!("无法读取选择文件 [cannot read selection file]: {error}"),
+        )
+        .with_raw(json!({ "path": path.display().to_string() }))
+    })?;
+    if raw.len() > MAX_PACKAGE_LIST_BYTES {
+        return Err(TfError::staged(
+            "target",
+            "selection_invalid",
+            "选择集合超出大小上限 [selection exceeds size limit]",
+        ));
+    }
+    let text = String::from_utf8(raw).map_err(|_| {
+        TfError::staged(
+            "target",
+            "selection_invalid",
+            "选择集合不是有效 UTF-8 [selection is not valid UTF-8]",
+        )
+    })?;
+    parse_selection_json(&text, Some(path))
+}
+
 fn read_selection(config: &Config) -> Result<Option<HashSet<String>>> {
     let text = match fs::read_to_string(&config.target_selection) {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(TfError::from(error).context(config.target_selection.display()));
+            return Err(TfError::staged(
+                "target",
+                "selection_unreadable",
+                format!(
+                    "无法读取选择集合 [cannot read selection]: {}: {error}",
+                    config.target_selection.display()
+                ),
+            ));
         }
     };
-    let value = serde_json::from_str::<Value>(&text).map_err(|error| {
-        TfError::staged(
-            "target",
-            "selection_invalid",
-            format!("选择集合不是合法 JSON [selection is not valid JSON]: {error}"),
-        )
-        .with_raw(json!({ "path": config.target_selection.display().to_string() }))
-    })?;
-    let packages = value
-        .get("packages")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|name| valid_package_name(name))
-                .map(str::to_owned)
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-    Ok(Some(packages))
+    let names = parse_selection_json(&text, Some(&config.target_selection))?;
+    Ok(Some(names.into_iter().collect()))
 }
 
 /// 当前实际存在的后端名称，供列表页展示。
@@ -818,11 +945,45 @@ pub(crate) fn list_value(config: &Config) -> Result<Value> {
     }))
 }
 
+struct SavedConfig {
+    bytes: Option<Vec<u8>>,
+}
+
+impl SavedConfig {
+    fn read(path: &Path) -> Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Self { bytes: Some(bytes) }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self { bytes: None }),
+            Err(error) => Err(TfError::from(error).context(path.display())),
+        }
+    }
+
+    fn restore(&self, path: &Path) -> Result<()> {
+        match &self.bytes {
+            Some(bytes) => atomic_file::write(path, bytes),
+            None => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(TfError::from(error).context(path.display())),
+            },
+        }
+    }
+}
+
 /// 保存手动选择并立即应用。`user_config` 是写入 `target_mode` 的配置文件。
 pub(crate) fn apply_selection(
     config: &Config,
     user_config: &Path,
     names: Vec<String>,
+) -> Result<Value> {
+    apply_selection_with(config, user_config, names, list_installed_packages)
+}
+
+fn apply_selection_with(
+    config: &Config,
+    user_config: &Path,
+    names: Vec<String>,
+    list_packages: impl FnOnce() -> Result<String>,
 ) -> Result<Value> {
     for name in &names {
         if !valid_package_name(name) {
@@ -836,6 +997,7 @@ pub(crate) fn apply_selection(
     let mut unique = names;
     unique.sort();
     unique.dedup();
+    let selection_set = unique.iter().cloned().collect::<HashSet<_>>();
     let payload = json!({
         "version": 1,
         "updated_at": std::time::SystemTime::now()
@@ -844,16 +1006,51 @@ pub(crate) fn apply_selection(
             .unwrap_or(0),
         "packages": unique,
     });
-    let text = format!(
+    let selection_text = format!(
         "{}\n",
-        serde_json::to_string_pretty(&payload).unwrap_or_default()
+        serde_json::to_string_pretty(&payload).map_err(|error| {
+            TfError::staged(
+                "target",
+                "selection_serialize",
+                format!("选择集合序列化失败 [selection serialize failed]: {error}"),
+            )
+        })?
     );
-    crate::atomic_file::write(&config.target_selection, text.as_bytes())?;
-    crate::config::update_key(user_config, "target_mode", "manual")?;
+    // 先校验并渲染全部后端与配置，确认无误后再提交，失败则回滚配置与选择文件。
+    // Validate and render all backends and config before writing; roll back on commit failure.
+    let user_config_bytes =
+        crate::config::render_updated_keys(user_config, &[("target_mode", "manual")])?;
+    let prev_selection = SavedConfig::read(&config.target_selection)?;
+    let prev_user_config = SavedConfig::read(user_config)?;
 
     let mut manual = config.clone();
     manual.target_mode = TargetMode::Manual;
-    let outcome = generate(&manual)?;
+    let planned = plan_generate(&manual, Some(&selection_set), list_packages)?;
+
+    atomic_file::write(&config.target_selection, selection_text.as_bytes())?;
+    if let Err(error) = atomic_file::write(user_config, &user_config_bytes) {
+        let _ = prev_selection.restore(&config.target_selection);
+        return Err(error);
+    }
+    let outcome = match commit_planned(planned) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let mut rollback_errors = Vec::new();
+            if let Err(e) = prev_user_config.restore(user_config) {
+                rollback_errors.push(e.to_string());
+            }
+            if let Err(e) = prev_selection.restore(&config.target_selection) {
+                rollback_errors.push(e.to_string());
+            }
+            if !rollback_errors.is_empty() {
+                return Err(TfError::new(format!(
+                    "目标选择应用失败且回滚失败 [apply and rollback failed]: {error}; {}",
+                    rollback_errors.join("; ")
+                )));
+            }
+            return Err(error);
+        }
+    };
     outcome.log();
     Ok(json!({
         "mode": "manual",
@@ -863,12 +1060,46 @@ pub(crate) fn apply_selection(
     }))
 }
 
-/// 切换回全量模式并立即应用。
+/// 切换目标模式并立即应用；任一步失败均保持原配置不变。
 pub(crate) fn switch_mode(config: &Config, user_config: &Path, mode: TargetMode) -> Result<Value> {
-    crate::config::update_key(user_config, "target_mode", mode.label())?;
+    switch_mode_with(config, user_config, mode, list_installed_packages)
+}
+
+fn switch_mode_with(
+    config: &Config,
+    user_config: &Path,
+    mode: TargetMode,
+    list_packages: impl FnOnce() -> Result<String>,
+) -> Result<Value> {
+    if mode == TargetMode::Manual && read_selection(config)?.is_none() {
+        return Err(TfError::staged(
+            "target",
+            "selection_missing",
+            "手动模式缺少选择集合，请先应用目标选择 [manual selection missing]",
+        )
+        .with_hint("target.error.selection_missing")
+        .with_raw(json!({ "path": config.target_selection.display().to_string() })));
+    }
+    let user_config_bytes =
+        crate::config::render_updated_keys(user_config, &[("target_mode", mode.label())])?;
+    let prev_user_config = SavedConfig::read(user_config)?;
+
     let mut updated = config.clone();
     updated.target_mode = mode;
-    let outcome = generate(&updated)?;
+    let planned = plan_generate(&updated, None, list_packages)?;
+
+    atomic_file::write(user_config, &user_config_bytes)?;
+    let outcome = match commit_planned(planned) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if let Err(rollback_error) = prev_user_config.restore(user_config) {
+                return Err(TfError::new(format!(
+                    "切换目标模式失败且回滚失败 [mode switch and rollback failed]: {error}; {rollback_error}"
+                )));
+            }
+            return Err(error);
+        }
+    };
     outcome.log();
     Ok(json!({
         "mode": mode.label(),
@@ -1419,5 +1650,100 @@ mod tests {
             b"previous backup\n"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_selection_rejects_missing_or_non_array_packages() {
+        let (mut config, root) = test_config("selection-invalid");
+        fs::create_dir_all(&root).unwrap();
+        config.target_selection = root.join("target-selection.json");
+
+        for body in [
+            r#"{"version":1}"#,
+            r#"{"version":1,"packages":"com.example.app"}"#,
+            r#"{"version":1,"packages":[123]}"#,
+            r#"{"version":1,"packages":["bad name!"]}"#,
+            r#"123"#,
+        ] {
+            fs::write(&config.target_selection, body).unwrap();
+            let err = read_selection(&config).expect_err(body);
+            assert_eq!(err.stage(), Some("target"));
+        }
+
+        fs::write(
+            &config.target_selection,
+            r#"{"version":1,"packages":["com.example.a","com.example.b"]}"#,
+        )
+        .unwrap();
+        let parsed = read_selection(&config).unwrap().unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains("com.example.a"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn apply_selection_and_switch_mode_preserve_config_on_failure() {
+        let (mut config, root) = test_config("atomic-mode-switch");
+        fs::create_dir_all(config.target_txt.parent().unwrap()).unwrap();
+        config.target_selection = root.join("target-selection.json");
+        let user_config = root.join("config.conf");
+        fs::write(&user_config, "debug=0\ntarget_mode=auto\n").unwrap();
+        fs::write(&config.target_txt, "com.keep!\n").unwrap();
+
+        // 缺少 target-selection.json 时切到 manual 必须失败，且 config.conf 保持 auto。
+        let err = switch_mode_with(&config, &user_config, TargetMode::Manual, || {
+            panic!("must not scan when selection is missing")
+        })
+        .expect_err("missing selection must fail");
+        assert_eq!(err.code(), Some("selection_missing"));
+        assert_eq!(
+            fs::read_to_string(&user_config).unwrap(),
+            "debug=0\ntarget_mode=auto\n"
+        );
+
+        // apply_selection 扫描失败时，既不写入 target-selection.json，也不改写 config.conf。
+        let err = apply_selection_with(&config, &user_config, vec!["com.a".into()], || {
+            Err(TfError::new("mock scan error"))
+        })
+        .expect_err("scan failure must abort before writing");
+        assert!(err.to_string().contains("mock scan error"));
+        assert!(!config.target_selection.exists());
+        assert_eq!(
+            fs::read_to_string(&user_config).unwrap(),
+            "debug=0\ntarget_mode=auto\n"
+        );
+
+        // 合法扫描成功写入 selection 与 config.conf，并同步 target.txt。
+        let ok = apply_selection_with(&config, &user_config, vec!["com.a".into()], || {
+            Ok("package:/data/app/a/base.apk=com.a uid:10001\npackage:/data/app/b/base.apk=com.b uid:10002\n".into())
+        })
+        .expect("valid apply succeeds");
+        assert_eq!(ok["mode"], json!("manual"));
+        assert!(config.target_selection.is_file());
+        assert!(
+            fs::read_to_string(&user_config)
+                .unwrap()
+                .contains("target_mode=manual")
+        );
+        let rendered = fs::read_to_string(&config.target_txt).unwrap();
+        assert!(rendered.contains("com.a"));
+        assert!(!rendered.contains("com.b"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn render_target_file_preserves_leading_user_lines_and_strips_separator_after_end() {
+        let current = "\n# header comment\n# BEGIN TeeForge-CD managed targets\ncom.old\n# END TeeForge-CD managed targets\n\ncom.user?\n";
+        let rendered = render_target_file(current, &packages(&["com.new"])).unwrap();
+        assert_eq!(
+            rendered,
+            "# BEGIN TeeForge-CD managed targets\ncom.new\n# END TeeForge-CD managed targets\n\n\n# header comment\ncom.user?\n"
+        );
+        // 再次渲染必须幂等。
+        assert_eq!(
+            render_target_file(&rendered, &packages(&["com.new"])).unwrap(),
+            rendered
+        );
     }
 }

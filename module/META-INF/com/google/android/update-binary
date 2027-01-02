@@ -7,7 +7,7 @@
 umask 022
 
 # echo before loading util_functions
-ui_print() { echo ""; }
+ui_print() { echo "$1"; }
 
 require_new_magisk() {
   ui_print "*******************************"
@@ -20,12 +20,12 @@ require_new_magisk() {
 # Load util_functions.sh
 #########################
 
-OUTFD=
-ZIPFILE=
+OUTFD=$2
+ZIPFILE=$3
 
 [ -f /data/adb/magisk/util_functions.sh ] || require_new_magisk
 . /data/adb/magisk/util_functions.sh
-[  -lt 20400 ] && require_new_magisk
+[ "${MAGISK_VER_CODE:-0}" -lt 20400 ] && require_new_magisk
 
 install_module
 exit 0

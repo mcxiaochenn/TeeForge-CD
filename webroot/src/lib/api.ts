@@ -7,7 +7,8 @@
 
 import {
   CONFIG,
-  SELECTION_FILE,
+  DATA_DIR,
+  MODDIR,
   TEEFORGE,
   exec,
   hasHost,
@@ -73,7 +74,7 @@ function parseEnvelope<T>(stdout: string, exitCode: number): T {
 /** 一次性执行，等待结果。 */
 export async function call<T>(args: string): Promise<T> {
   if (!hasHost()) throw new ApiError({ message: 'bridge-unavailable' });
-  const result = await exec(command(args), JSON.stringify({ cwd: '/data/adb/modules/teeforge_cd' }));
+  const result = await exec(command(args), JSON.stringify({ cwd: MODDIR }));
   return parseEnvelope<T>(result.stdout, result.code);
 }
 
@@ -128,7 +129,7 @@ export interface Bootstrap {
   system: { kernel: string; selinux: string };
   module: { version: string; version_code: number };
   root: { method: string; version: string };
-  config: { keybox_source: 'remote' | 'rkp'; keybox_remote_slot: 1 | 2 | 3; target_mode: 'auto' | 'manual'; update_channel: string };
+  config: { keybox_source: 'remote' | 'rkp'; keybox_remote_slot: 1 | 2 | 3; target_mode: 'auto' | 'manual' };
   capabilities: { rkp_platform: boolean; rkp_supported: boolean; rkp_artifacts: boolean };
   paths: { rkp_dir: string; keybox_dir: string };
 }
@@ -170,31 +171,21 @@ export interface RkpArtifacts {
   meta: Record<string, unknown> | null;
 }
 
-export interface UpdateInfo {
-  channel: string;
-  endpoint: string;
-  current: { version: string; version_code: number };
-  latest: {
-    version: string;
-    version_code: number;
-    zip_url: string;
-    changelog_url: string | null;
-    sha256: string | null;
-    size: number | null;
-  };
-  available: boolean;
-}
-
-export interface UpdateInstall {
-  installed: boolean;
-  reason?: string;
-  version?: string;
-  installer?: string;
-  needs_reboot?: boolean;
-  saved_to?: string;
-}
-
 // ---------------------------------------------------------------- 具体命令
+
+let stagingSeq = 0;
+// 24 KiB（4 的倍数），远低于 Linux 单参数 MAX_ARG_STRLEN（128 KiB）。
+const BASE64_CHUNK_SIZE = 24_000;
+
+function toBase64Utf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
 
 export const api = {
   bootstrap: () => call<Bootstrap>('--bootstrap'),
@@ -213,26 +204,39 @@ export const api = {
       onLog,
     ),
 
-  updateChannel: (channel: 'stable' | 'dev') =>
-    call<{ channel: string }>(`--update-channel ${channel}`),
-  updateCheck: () => callStream<UpdateInfo>('--self-update check'),
-  updateInstall: (onLog?: (chunk: string) => void) =>
-    callStream<UpdateInstall>('--self-update install', onLog),
-
   /**
-   * 手动选择集合：先写文件再让后端读取，避免把几百个包名塞进命令行。
-   * The selection is written as a file so argument length never becomes a limit.
+   * 手动选择集合：不直接覆写正式 target-selection.json，避免校验或写入失败破坏旧配置；
+   * 小负载直接走 stdin，大负载分块写入临时文件后通过 stdin 传给 `--target-apply -` 并清理。
    */
   async targetApply(packages: string[]): Promise<ApplyResult> {
+    if (!hasHost()) throw new ApiError({ message: 'bridge-unavailable' });
     const payload = JSON.stringify({ version: 1, packages }, null, 0);
-    const encoded = btoa(unescape(encodeURIComponent(payload)));
-    const write = await exec(
-      `printf '%s' '${encoded}' | base64 -d > '${SELECTION_FILE}'`,
-      '{}',
-    );
-    if (write.code !== 0) {
-      throw new ApiError({ message: write.stderr || '无法写入选择文件 [cannot write selection]' });
+    const encoded = toBase64Utf8(payload);
+    const applyCmd = command('--target-apply -');
+    const execOptions = JSON.stringify({ cwd: MODDIR });
+
+    if (encoded.length <= BASE64_CHUNK_SIZE) {
+      const result = await exec(`printf '%s' '${encoded}' | base64 -d | ${applyCmd}`, execOptions);
+      return parseEnvelope<ApplyResult>(result.stdout, result.code);
     }
-    return call<ApplyResult>(`--target-apply ${SELECTION_FILE}`);
+
+    const tmp = `${DATA_DIR}/.target-selection.${Date.now()}.${++stagingSeq}.b64`;
+    try {
+      const init = await exec(`mkdir -p '${DATA_DIR}' && : > '${tmp}'`, execOptions);
+      if (init.code !== 0) {
+        throw new ApiError({ message: init.stderr || '无法创建临时选择文件 [cannot create staging selection]' });
+      }
+      for (let offset = 0; offset < encoded.length; offset += BASE64_CHUNK_SIZE) {
+        const chunk = encoded.slice(offset, offset + BASE64_CHUNK_SIZE);
+        const append = await exec(`printf '%s' '${chunk}' >> '${tmp}'`, execOptions);
+        if (append.code !== 0) {
+          throw new ApiError({ message: append.stderr || '无法写入临时选择文件 [cannot write staging selection]' });
+        }
+      }
+      const result = await exec(`base64 -d < '${tmp}' | ${applyCmd}`, execOptions);
+      return parseEnvelope<ApplyResult>(result.stdout, result.code);
+    } finally {
+      await exec(`rm -f '${tmp}'`, execOptions).catch(() => {});
+    }
   },
 };

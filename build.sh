@@ -23,7 +23,7 @@ if [ "$CLEAN" -eq 1 ]; then
     rm -rf out/bin
 fi
 
-cargo run -p xtask -- build
+cargo run --locked -p xtask -- build
 
 if [ "$PUSH" -eq 1 ]; then
     ARCH=$(adb shell getprop ro.product.cpu.abi | tr -d '\r')

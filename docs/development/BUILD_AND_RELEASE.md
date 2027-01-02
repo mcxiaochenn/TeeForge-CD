@@ -4,7 +4,7 @@
 
 - Rust toolchain：读取 `rust-toolchain.toml`。
 - Android NDK：API 24 linker，建议 NDK r27+。
-- Node.js：用于 `webroot/` 的 Astro 构建。
+- Node.js：用于 `webroot/` 的 Vite + Vue 3 构建。
 - Android ABI 构建需要设置 `NDK` 或 `ANDROID_NDK_HOME`。
 
 ## 常用入口
@@ -32,12 +32,12 @@ OMK TOML 编辑使用锁定的 `toml_edit` parse 功能，不启用其格式化�
 
 ## xtask 阶段
 
-1. 按四 ABI 配置 Cargo target 和 NDK clang linker。
+1. 按四 ABI 配置 Cargo target 和 NDK clang linker，使用 `--locked` 锁定依赖构建。
 2. 以 release 配置分别构建 `teeforge` 与 `teeforge-hide`，复制到 `out/bin/<abi>/`。
 3. 用 ELF machine 和 `llvm-readelf` 分别检查两个产物的架构及动态依赖。
 4. 在锁定依赖环境中构建 WebUI。
 5. 在暂存目录注入 `version`、`versionCode` 和 dev 渠道信息，并把 `out/bin/` 整体复制为模块的 `runtime/<abi>/`。
-6. 检查源码、暂存目录和最终 ZIP 内 Shell 文件均为纯 LF。
+6. 检查源码、暂存目录和最终 ZIP 内 Shell 文件（含 `update-binary`）均为纯 LF，并在源码阶段执行 `sh -n` / `bash -n` 语法校验。
 7. 生成 `.sha256`，创建 ZIP，复核清单存在并执行体积门禁。
 
 限制：单个 `teeforge` 不超过 1.5 MiB，`teeforge-hide` 不超过 512 KiB，完整 ZIP 不超过 6 MiB；两者依赖只允许 Android `libc.so` 和 `libdl.so`。
@@ -52,8 +52,9 @@ OMK TOML 编辑使用锁定的 `toml_edit` parse 功能，不启用其格式化�
 ## GitHub Actions
 
 - `ci.yml`：格式、Clippy、主机测试、四 ABI 打包、ELF/清单/体积验证。
-- `dev.yml`：master push 后构建 dev 包、上传 Artifact，并更新 page 分支 dev 文件。
-- `release.yml`：标签或手动版本触发正式 Release。
+- `dev.yml`：master push 后执行格式/Clippy/主机测试门禁，构建并校验 dev 包、上传 Artifact，更新 page 分支 dev 文件（供管理器 `updateJson` 更新）。
+- `release.yml`：标签或手动版本（经 `env:` 隔离并校验格式）触发正式 Release，发布前执行格式/Clippy/主机测试与产物校验门禁。
+- 三个工作流均对 Android NDK 下载执行 SHA-256 校验并启用缓存，第三方 Actions 均锁定至 commit SHA。
 - `keybox-sync.yml`：三槽位全部获取并通过共享主机格式校验后，才准备并发布到 page 分支；任一失败不发布。测试仅使用合成材料，真实上游兼容检查不留存材料或打印内容。
 - 三槽位功能上线先更新并验证同步数据，再分发新版 WebUI；默认槽位保持旧客户端兼容。
 

@@ -1,12 +1,11 @@
 use crate::config::{self, Config};
 use crate::error::{Result, TfError};
+use crate::info::MODULE_PROP;
 use crate::logging::{self, Level};
 use crate::rootdetect;
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
-
-const MODULE_PROP: &str = "/data/adb/modules/teeforge_cd/module.prop";
 
 pub(crate) fn update(config: &Config) -> Result<()> {
     let path = Path::new(MODULE_PROP);

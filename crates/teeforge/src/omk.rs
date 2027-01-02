@@ -128,6 +128,7 @@ pub(crate) fn render(text: &str, packages: &[String]) -> Result<String> {
     let managed = markers(text, &classes, &span)?;
     let mut manual = BTreeSet::new();
     let mut last_manual = None;
+    let mut last_manual_before_region = None;
     for value in array.iter() {
         let name = value
             .as_str()
@@ -140,6 +141,9 @@ pub(crate) fn render(text: &str, packages: &[String]) -> Result<String> {
                 }
                 continue;
             }
+            if value_span.end <= region.start {
+                last_manual_before_region = Some(value_span.clone());
+            }
         }
         manual.insert(name.trim().to_owned());
         last_manual = Some(value_span);
@@ -149,6 +153,7 @@ pub(crate) fn render(text: &str, packages: &[String]) -> Result<String> {
         .iter()
         .filter(|name| !manual.contains(name.as_str()))
         .collect();
+    let has_generated = !generated.is_empty();
     let mut block = format!("  {BEGIN}{newline}");
     for name in generated {
         // 扫描器已校验包名，仍使用 JSON 字符串转义作为 TOML 基本字符串。
@@ -161,7 +166,21 @@ pub(crate) fn render(text: &str, packages: &[String]) -> Result<String> {
     block.push_str(&format!("  {END}{newline}"));
     let mut result = text.to_owned();
     if let Some(region) = managed {
+        // 若已有空的受管区块且紧邻其前的手动条目缺尾随逗号，重新插入自动项时一并补齐。
+        // When repopulating an empty managed region, add a comma after the preceding manual entry if missing.
+        let comma_before = has_generated
+            .then(|| {
+                last_manual_before_region.as_ref().filter(|value| {
+                    !(value.end..region.start)
+                        .any(|i| classes[i] == 0 && text.as_bytes()[i] == b',')
+                })
+            })
+            .flatten()
+            .map(|value| value.end);
         result.replace_range(region, &block);
+        if let Some(at) = comma_before {
+            result.insert(at, ',');
+        }
     } else {
         let close = span.end - 1;
         // 在最后一个手动值后补逗号，不移动行尾注释。
@@ -256,5 +275,14 @@ mod tests {
         assert!(!output.contains("old.app"));
         assert_eq!(output, render(&output, &["new.app".into()]).unwrap());
         assert!(render(&input.replace(BEGIN, &format!("{BEGIN} broken")), &[]).is_err());
+    }
+
+    #[test]
+    fn repopulating_empty_managed_region_inserts_missing_comma_after_preceding_manual_entry() {
+        let input = format!("scoop = [\n  'manual.app'\n  {BEGIN}\n  {END}\n]\n");
+        let output = render(&input, &["new.app".into()]).unwrap();
+        assert!(output.contains("'manual.app',"));
+        assert!(output.contains("\"new.app\","));
+        assert_eq!(output, render(&output, &["new.app".into()]).unwrap());
     }
 }

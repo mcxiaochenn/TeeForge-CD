@@ -21,7 +21,7 @@ WebUI 通过 `ksu.spawn()` 流式读取进度、`ksu.exec()` 读取一次性结�
 index.html            主题在首帧前确定；挂载点
 main.ts               i18n → createApp → router → 首屏数据
 App.vue               应用栏 + router-view（无页面级过渡，避免低端 WebView 空白帧）
-router.ts             hash 路由：/ /target /keybox /rkp /update
+router.ts             hash 路由：/ /target /keybox /rkp
 lib/
   ksu.ts              宿主探测、exec/spawn、应用名与图标
   api.ts              唯一的命令出口：拼参数、解析 {ok,data} / {ok,error}
@@ -29,7 +29,7 @@ lib/
 state/session.ts      首屏数据单例（--bootstrap 只调一次）
 components/ui/        按钮、浮层、分段控件、徽章、图标、空态
 components/layout/    应用栏、设备信息栏、分组卡、入口行、偏好浮层
-pages/                五个页面
+pages/                四个页面（Home / Target / Keybox / RKP）
 styles/tokens.css     色彩、圆角、间距、动效、安全区令牌（明/暗两套）
 styles/tailwind.css   Tailwind 入口与全局基样式
 ```
@@ -38,10 +38,10 @@ styles/tailwind.css   Tailwind 入口与全局基样式
 
 数据与契约：
 
-- 首屏只发一条 `--bootstrap --json`，一次拿到设备、Root、模块版本、配置与能力位；`getprop` 全量输出在 Rust 侧解析。
-- 页面动作分别调用 `--target-list`、`--target-apply`、`--target-mode`、`--keybox --source`、`--rkp-status`、`--rkp-issue`、`--rkp-artifacts`、`--rkp-delete`、`--self-update`。
+- 首屏只发一条 `--bootstrap --json`，一次拿到设备、Root、模块版本、配置与能力位；`getprop` 全量输出在 Rust 侧解析并复用给 RKP 前置探测。
+- 页面动作分别调用 `--target-list`、`--target-apply`（支持 `-` 从 stdin 读入）、`--target-mode`、`--keybox --source`、`--rkp-status`、`--rkp-issue`、`--rkp-artifacts`、`--rkp-delete`。模块升级交由 KernelSU / Magisk / APatch 管理器通过 `module.prop` 的 `updateJson` 完成，WebUI 与后端不再内置自更新流程。
 - `--json` 成功返回 `{"ok":true,"data":...}`，失败返回 `{"ok":false,"error":{stage,code,message,hint,raw}}`；日志固定走 stderr，不污染 JSON。
-- 错误按阶段透传：`prerequisite` / `transport` / `frame` / `ta` / `server` / `keybox` / `target` / `update`。TA 状态码保留原始值，页面按 `rkp.code.<code>` 查解释，未收录的码只显示原值。
+- 错误按阶段透传：`prerequisite` / `transport` / `frame` / `ta` / `server` / `keybox` / `target` / `cli`。TA 状态码保留原始值，页面按 `rkp.code.<code>` 查解释，未收录的码只显示原值。
 - 主题与语言持久化键仍为 `tf-theme` / `tf-lang`。
 - 版本展示统一走 `formatVersion()`：`module.prop` 不带 `v`、CDN 清单带 `v`，调用点不再各自拼前缀。
 - 视口约定：`body` 只用 `min-height: 100%`（不锁 `vh`/`dvh`），横向用 `overflow-x: clip`（`@supports` 兜底 `hidden`，避免破坏 sticky），viewport 禁止缩放。导航栏不使用相对容器的负外边距——那会让块级自动宽度增加 32px 并撑出横向滚动。
@@ -53,16 +53,15 @@ styles/tailwind.css   Tailwind 入口与全局基样式
 | 模块 | 职责 |
 |---|---|
 | `cli` | 兼容参数解析、动作顺序和统一退出码 |
-| `config` | 默认值、系统/用户配置优先级和兼容回退 |
+| `config` | 默认值、系统/用户配置优先级、严格键值更新（不回退 CWD） |
 | `target` | 调用 `cmd package list packages -f -U --user 0`，筛选用户应用/UID，并适配三种配置格式后原子事务写入 |
 | `omk` | 用锁定的 toml_edit 定位 scoop，保留手动项、注释及扩展表头，更新受管区块 |
-| `keybox` | 按 `keybox_source` 取远程池或本机 RKP 产物、严格解码和按实际后端多目标回滚 |
+| `keybox` | 按 `keybox_source` 取远程池或本机 RKP 产物、有界超时下载、严格解码和按实际后端多目标回滚 |
 | `rkp` | 设备端 RKP：前置检查、CSR_V2 帧、TA 隔离子进程、服务交互、证书链校验、产物落盘与删除、错误码解释 |
-| `update` | 更新清单解析、单一 CDN 端点、sha256/大小/ZIP 头校验、按 root 管理器调用安装器 |
 | `info` | `--bootstrap` 单次采集（getprop 全量、内核、SELinux、模块版本、能力位） |
 | `rootdetect` | 环境变量和 `/data/adb/*` 路径检测 |
-| `volume` | 动态扫描 input event，封装设备输入 unsafe 适配 |
-| `atomic_file` | 同目录临时文件、同步写入和原子替换；OMK 专用路径保留 UID/GID、mode 和 Android SELinux 标签 |
+| `volume` | 动态扫描 input event，封装设备输入 unsafe 适配（`OwnedFd` + `O_CLOEXEC` + `EINTR`/断连处理） |
+| `atomic_file` | 同目录临时文件、同步写入、原子替换及父目录 `fsync`；保留元数据路径采用 `O_NOFOLLOW` 单 fd 读取 UID/GID、mode 和 Android SELinux 标签 |
 | `logging` | 分级日志、debug 文件和最近 15 份清理 |
 
 所有设备端操作返回 `Result`；外部命令必须检查真实退出状态。target、配置、Keybox 和模块描述更新均不直接覆盖旧内容。
@@ -74,17 +73,19 @@ styles/tailwind.css   Tailwind 入口与全局基样式
 ```text
 /data/adb/teeforge/sys.conf
 /data/adb/teeforge/config.conf
+/data/adb/teeforge/target-selection.json
+/data/adb/teeforge/hide-state
 /data/adb/teeforge/logs/
 /data/adb/teeforge/keybox/
-/data/adb/teeforge/keybox/.rkp-issued
 /data/adb/teeforge/keybox/tmp/
+/data/adb/teeforge/RKP/
 /data/adb/tricky_store/target.txt
 /data/adb/tricky_store/keybox.xml
 /data/adb/teesim/config.json
 /data/adb/teesim/keybox.xml
 ```
 
-加载顺序为：默认值 → `sys.conf` → 用户配置；用户配置覆盖同名系统键。缺少规范文件时，开发环境允许回退到当前目录的旧配置文件。
+加载顺序为：默认值 → `sys.conf` → 用户配置；用户配置覆盖同名系统键，不回退读取当前工作目录配置文件。升级选择“保留配置”时保留 `config.conf`、`target-selection.json` 与 `RKP/`，仅清理日志、缓存与运行时状态文件。
 
 ## Keybox 数据流
 
@@ -166,13 +167,14 @@ PendingUpdate 保存渲染使用的原始字节。OMK 替换前检查原始内�
 弱隐由独立二进制 `crates/teeforge-hide` 执行；主程序不再包含该逻辑，也不再提供 `--hide-bl`。
 
 - 两阶段：`post-fs-data.sh` 在 zygote 启动前执行 `--stage early`；`service.sh` 在 `sys.boot_completed` 后执行 `--stage late` 二次加固，防止厂商脚本在启动后期写回。早期阶段串行阻塞开机，二进制在该阶段不做任何等待。
-- 一次无参数 `resetprop` 全量 dump 建立基线，之后逐条比较；值相同直接跳过，避免每条属性多 fork 一次。
+- 优先一次 `getprop` 全量 dump 建立基线（格式固定，不依赖各 Root 管理器的 `resetprop` 实现），仅在 `getprop` 失败或为空时回退 `resetprop`；空 dump 视为错误。之后逐条比较，值相同直接跳过，避免每条属性多 fork 一次。
 - 只改已存在的属性，不凭空创建。属性缺失记为 `missing`，不计入失败；这同时避免在非对应品牌设备上凭空出现三星、一加等专有属性。
 - 删除前先在全量快照里确认存在，不存在记为 `absent`。`ro.build.selinux` 这类旧属性在现代设备上通常已不存在，而 `resetprop --delete` 对不存在的节点返回非零，不能当作错误。
 - recovery 相关属性只在当前值为 `recovery` 时改为 `unknown`，正常开机不得留下 `unknown`。
 - `ro.build.type` / `ro.build.tags` 连同 `ro.<分区>.build.type` / `ro.<分区>.build.tags` 一起遍历，只匹配单段分区名。
-- `ro.boot.vbmeta.size` 用 `blockdev --getsize64` 读取真实分区大小，且仅当属性已存在时写入；`ro.boot.vbmeta.digest` 不做回填，`dd` + `sha256` 的结果不等于 AVB digest。
-- 退出码：单条失败记 WARN 并返回 0；`resetprop` 不可用返回 1；`--strict` 下任何失败返回 1。
+- 不改写 `ro.boot.vbmeta.size`（分区大小与 bootloader 报出的 vbmeta 镜像大小语义不同）与 `ro.boot.vbmeta.digest`（`dd` + `sha256` 不等于 AVB digest）。
+- 写入完成后执行回读校验（同时检查值不一致、写入后属性消失以及应删除属性仍存在），并将摘要原子写入 `/data/adb/teeforge/hide-state`（可用 `--status` 查看）。
+- 退出码：单条属性失败记 WARN 并返回 0；`resetprop` 不可用（缺失或无法启动）直接返回 1；`--strict` 下任何属性失败或回读不一致返回 1。
 - 配置键 `blhide` 与 `blhide_*` 仍由 `customize.sh` 写入 `config.conf`，只由 `teeforge-hide` 读取。
 
 ## 构建产物和 ABI

@@ -244,9 +244,10 @@ onMounted(load);
     </div>
 
     <AppSheet
-      v-model:open="confirmOpen"
+      :open="confirmOpen"
       :title="t('target.confirm.title')"
       :subtitle="t('target.selected', { n: selectedCount })"
+      @update:open="value => { if (!busy) confirmOpen = value; }"
     >
       <p class="text-sm leading-relaxed text-muted">{{ t('target.confirm.body') }}</p>
       <ul v-if="backendNames.length" class="mt-3 flex flex-col gap-1.5">
@@ -257,7 +258,7 @@ onMounted(load);
       </ul>
       <template #footer>
         <div class="flex justify-end gap-2">
-          <AppButton variant="ghost" @click="confirmOpen = false">{{ t('common.cancel') }}</AppButton>
+          <AppButton variant="ghost" :disabled="busy" @click="confirmOpen = false">{{ t('common.cancel') }}</AppButton>
           <AppButton :loading="busy" @click="apply">{{ t('common.confirm') }}</AppButton>
         </div>
       </template>

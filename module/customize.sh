@@ -91,8 +91,13 @@ if [ -d "$TEEFORGE_DIR" ]; then
             rm -rf "$TEEFORGE_DIR"
         else
             ui_print "  保留配置 [Keeping config]"
-            find "$TEEFORGE_DIR" -type f ! -name "config.conf" -delete 2>/dev/null
-            find "$TEEFORGE_DIR" -type d -empty -delete 2>/dev/null
+            # 只清理日志、缓存与运行时状态，保留 config.conf、target-selection.json 与 RKP/ 产物。
+            # Clean logs, caches, and runtime state only; keep config.conf, target-selection.json, and RKP/.
+            rm -rf "$TEEFORGE_DIR/logs" \
+                "$TEEFORGE_DIR/keybox" \
+                "$TEEFORGE_DIR/update" \
+                "$TEEFORGE_DIR/sys.conf" \
+                "$TEEFORGE_DIR/hide-state"
         fi
     else
         ui_print "  无配置文件，清除目录 [No config, cleaning dir]"

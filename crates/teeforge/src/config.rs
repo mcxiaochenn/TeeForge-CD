@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 pub(crate) const SYS_CONFIG: &str = "/data/adb/teeforge/sys.conf";
 pub(crate) const USER_CONFIG: &str = "/data/adb/teeforge/config.conf";
 pub(crate) const DEFAULT_RKP_SERVER: &str = "https://remoteprovisioning.googleapis.com/v1";
-pub(crate) const DEFAULT_UPDATE_BASE: &str = "https://teeforge.mcxiaochen.top/files/update";
 
 /// Keybox 来源 [Where the installed keybox comes from].
 ///
@@ -62,41 +61,8 @@ impl TargetMode {
     }
 }
 
-/// 更新通道 [Update channel].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UpdateChannel {
-    Stable,
-    Dev,
-}
-
-impl UpdateChannel {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "stable" | "release" => Some(Self::Stable),
-            "dev" | "canary" => Some(Self::Dev),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Stable => "stable",
-            Self::Dev => "dev",
-        }
-    }
-
-    /// 通道对应的清单文件名 [Manifest file name for this channel].
-    pub(crate) fn manifest(self) -> &'static str {
-        match self {
-            Self::Stable => "release.json",
-            Self::Dev => "dev.json",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
-    pub(crate) packages_xml: PathBuf,
     pub(crate) target_txt: PathBuf,
     pub(crate) teesim_config: PathBuf,
     pub(crate) omk_enabled: bool,
@@ -108,10 +74,6 @@ pub(crate) struct Config {
     pub(crate) target_mode: TargetMode,
     pub(crate) target_selection: PathBuf,
     pub(crate) rkp_server: String,
-    pub(crate) update_base: String,
-    pub(crate) update_dir: PathBuf,
-    pub(crate) update_channel: UpdateChannel,
-    pub(crate) sources_conf: PathBuf,
     pub(crate) log_dir: PathBuf,
     pub(crate) root_method: String,
     pub(crate) root_version: String,
@@ -121,7 +83,6 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            packages_xml: "/data/system/packages.xml".into(),
             target_txt: "/data/adb/tricky_store/target.txt".into(),
             teesim_config: "/data/adb/teesim/config.json".into(),
             omk_enabled: false,
@@ -133,10 +94,6 @@ impl Default for Config {
             target_mode: TargetMode::Auto,
             target_selection: "/data/adb/teeforge/target-selection.json".into(),
             rkp_server: DEFAULT_RKP_SERVER.into(),
-            update_base: DEFAULT_UPDATE_BASE.into(),
-            update_dir: "/data/adb/teeforge/update".into(),
-            update_channel: UpdateChannel::Stable,
-            sources_conf: "/data/adb/teeforge/sources.conf".into(),
             log_dir: "/data/adb/teeforge/logs".into(),
             root_method: "Unknown".into(),
             root_version: "unknown".into(),
@@ -152,13 +109,14 @@ fn parse_bool(value: &str) -> bool {
 impl Config {
     pub(crate) fn load(user_path: &Path) -> Self {
         let mut config = Self::default();
-        let sys_path = existing_or_legacy(Path::new(SYS_CONFIG), Path::new("./sys.conf"));
-        if let Some(path) = sys_path {
-            config.apply_file(&path);
+        // 生产二进制不回退读取当前工作目录的 ./sys.conf 或 ./config.conf，避免 root 进程被 CWD 劫持。
+        // Never fall back to CWD ./sys.conf or ./config.conf in production to avoid root CWD hijacking.
+        let sys_path = Path::new(SYS_CONFIG);
+        if sys_path.is_file() {
+            config.apply_file(sys_path);
         }
-        let fallback = (user_path == Path::new(USER_CONFIG)).then_some(Path::new("./config.conf"));
-        if let Some(path) = existing_or_legacy(user_path, fallback.unwrap_or(user_path)) {
-            config.apply_file(&path);
+        if user_path.is_file() {
+            config.apply_file(user_path);
         }
         config
     }
@@ -181,7 +139,6 @@ impl Config {
 
     fn apply(&mut self, key: &str, value: &str) {
         match key {
-            "packages_xml" => self.packages_xml = value.into(),
             "target_txt" => self.target_txt = value.into(),
             "teesim_config" => self.teesim_config = value.into(),
             "omk_enabled" => self.omk_enabled = parse_bool(value),
@@ -198,9 +155,10 @@ impl Config {
                     self.keybox_remote_slot = slot;
                 }
             }
-            // 旧键：1.0 之前用自动优先设备端；升级后统一按 keybox_source 处理，
-            // 这里仅解析不生效，避免用户配置报错。
-            "rkp_mode" => {}
+            // 已废弃或已移除的旧键：保留静默忽略，避免升级后的用户配置报错。
+            // Deprecated/removed legacy keys: ignored silently so upgraded user configs stay valid.
+            "packages_xml" | "sources_conf" | "rkp_mode" | "update_base" | "update_dir"
+            | "update_channel" => {}
             "target_mode" => {
                 if let Some(mode) = TargetMode::parse(value) {
                     self.target_mode = mode;
@@ -213,19 +171,6 @@ impl Config {
                     self.rkp_server = server.into();
                 }
             }
-            "update_base" => {
-                let base = value.trim().trim_end_matches('/');
-                if !base.is_empty() {
-                    self.update_base = base.into();
-                }
-            }
-            "update_dir" => self.update_dir = value.into(),
-            "update_channel" => {
-                if let Some(channel) = UpdateChannel::parse(value) {
-                    self.update_channel = channel;
-                }
-            }
-            "sources_conf" => self.sources_conf = value.into(),
             "log_dir" => self.log_dir = value.into(),
             "root_method" => self.root_method = value.into(),
             "root_version" => self.root_version = value.into(),
@@ -235,37 +180,55 @@ impl Config {
     }
 }
 
-fn existing_or_legacy(primary: &Path, legacy: &Path) -> Option<PathBuf> {
-    if primary.is_file() {
-        Some(primary.to_path_buf())
-    } else if legacy.is_file() {
-        Some(legacy.to_path_buf())
-    } else {
-        None
+/// 读取并更新 `.conf` 文件中的一个或多个键值（返回待写入字节，不直接落盘）。
+///
+/// - 仅在 `NotFound` 时按空文件处理；其他 I/O 或 UTF-8 读取失败直接返回错误，避免清空原配置。
+/// - 按 `key.trim()` 匹配并去重，与 `apply_file` 解析规则一致。
+pub(crate) fn render_updated_keys(path: &Path, updates: &[(&str, &str)]) -> Result<Vec<u8>> {
+    for (key, value) in updates {
+        if key.is_empty()
+            || key.trim() != *key
+            || key.contains(['=', '\n', '\r'])
+            || value.contains(['\n', '\r'])
+        {
+            return Err(TfError::new(
+                "配置键值包含非法字符 [Configuration key/value contains invalid characters]",
+            ));
+        }
     }
+    let current = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(TfError::from(error).context(path.display())),
+    };
+    let mut seen = vec![false; updates.len()];
+    let mut lines = Vec::new();
+    for line in current.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('#')
+            && let Some((found, _)) = line.split_once('=')
+            && let Some(index) = updates.iter().position(|(key, _)| *key == found.trim())
+        {
+            if !seen[index] {
+                let (key, value) = updates[index];
+                lines.push(format!("{key}={value}"));
+                seen[index] = true;
+            }
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+    for ((key, value), replaced) in updates.iter().zip(seen) {
+        if !replaced {
+            lines.push(format!("{key}={value}"));
+        }
+    }
+    Ok(format!("{}\n", lines.join("\n")).into_bytes())
 }
 
 pub(crate) fn update_key(path: &Path, key: &str, value: &str) -> Result<()> {
-    if key.contains(['=', '\n', '\r']) || value.contains(['\n', '\r']) {
-        return Err(TfError::new(
-            "配置键值包含非法字符 [Configuration key/value contains invalid characters]",
-        ));
-    }
-    let current = fs::read_to_string(path).unwrap_or_default();
-    let mut replaced = false;
-    let mut lines = Vec::new();
-    for line in current.lines() {
-        if line.split_once('=').is_some_and(|(found, _)| found == key) {
-            lines.push(format!("{key}={value}"));
-            replaced = true;
-        } else {
-            lines.push(line.to_owned());
-        }
-    }
-    if !replaced {
-        lines.push(format!("{key}={value}"));
-    }
-    atomic_file::write(path, format!("{}\n", lines.join("\n")).as_bytes())
+    let bytes = render_updated_keys(path, &[(key, value)])?;
+    atomic_file::write(path, &bytes)
 }
 
 #[cfg(test)]
@@ -345,26 +308,61 @@ mod tests {
     }
 
     #[test]
-    fn target_mode_and_update_settings_are_validated() {
+    fn target_mode_and_rkp_settings_are_validated() {
         let mut config = Config::default();
         assert_eq!(config.target_mode, TargetMode::Auto);
-        assert_eq!(config.update_channel, UpdateChannel::Stable);
-        assert_eq!(config.update_base, DEFAULT_UPDATE_BASE);
 
         config.apply("target_mode", "manual");
         assert_eq!(config.target_mode, TargetMode::Manual);
         config.apply("target_mode", "bogus");
         assert_eq!(config.target_mode, TargetMode::Manual);
 
+        // 旧自更新键保持静默忽略。
         config.apply("update_channel", "dev");
-        assert_eq!(config.update_channel, UpdateChannel::Dev);
         config.apply("update_base", "https://example.test/update/");
-        assert_eq!(config.update_base, "https://example.test/update");
-        config.apply("update_base", "  ");
-        assert_eq!(config.update_base, "https://example.test/update");
+        config.apply("update_dir", "/tmp/update");
 
         config.apply("rkp_server", "  ");
         assert_eq!(config.rkp_server, DEFAULT_RKP_SERVER);
+    }
+
+    #[test]
+    fn update_key_trims_whitespace_deduplicates_and_rejects_read_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("teeforge-config-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.conf");
+        fs::write(
+            &file,
+            "# target_mode=auto\ntarget_mode = auto\ntarget_mode=manual\ndebug=1\n",
+        )
+        .unwrap();
+        update_key(&file, "target_mode", "manual").unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(text, "# target_mode=auto\ntarget_mode=manual\ndebug=1\n");
+
+        // 非 UTF-8 文件不得被静默清空。
+        let invalid = dir.join("invalid.conf");
+        fs::write(&invalid, [0xff_u8, 0xfe, 0x00]).unwrap();
+        assert!(update_key(&invalid, "debug", "1").is_err());
+        assert_eq!(fs::read(&invalid).unwrap(), [0xff_u8, 0xfe, 0x00]);
+
+        // 目录路径读取失败也不得被当作空文件处理。
+        assert!(update_key(&dir, "debug", "1").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_does_not_fall_back_to_cwd_files() {
+        let missing = std::env::temp_dir().join(format!(
+            "teeforge-missing-config-{}.conf",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing);
+        let config = Config::load(&missing);
+        assert_eq!(config, Config::default());
     }
 
     #[test]

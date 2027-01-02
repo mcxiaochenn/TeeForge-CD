@@ -17,7 +17,7 @@ npm run preview
 ```
 index.html              主题初始化脚本（首帧前）+ 挂载点
 src/main.ts             i18n → createApp → router → loadSession
-src/router.ts           hash 路由：/ /target /keybox /rkp /update
+src/router.ts           hash 路由：/ /target /keybox /rkp
 src/lib/ksu.ts          宿主探测（hasHost/canSpawn）、exec/spawn、应用名与图标
 src/lib/api.ts          唯一的命令出口：拼 --json 参数、解析信封、抛 ApiError
 src/lib/i18n.ts         字典加载、t()、setLanguage；缺键返回键名
@@ -25,7 +25,7 @@ src/lib/format.ts       字节/时间/指纹格式化
 src/state/session.ts    --bootstrap 结果单例，跨页共享
 src/components/ui/      AppButton/AppSheet/AppBadge/SegmentedControl/AppIcon/EmptyState
 src/components/layout/  AppBar/DeviceInfo/SectionCard/NavRow/PreferencesSheet
-src/pages/              HomePage/TargetPage/KeyboxPage/RkpPage/UpdatePage
+src/pages/              HomePage/TargetPage/KeyboxPage/RkpPage
 src/styles/tokens.css   设计令牌（明/暗两套，纯 hex/rgba）
 src/styles/tailwind.css Tailwind 入口与全局基样式
 public/i18n/*.json      运行时字典（zh/en/ja）
@@ -37,7 +37,7 @@ public/i18n/*.json      运行时字典（zh/en/ja）
 `{"ok":true,"data":{...}}`，失败是 `{"ok":false,"error":{stage,code,message,hint,raw}}`。
 `--json` 只允许搭配一个命令；进度日志在 stderr，不会污染 stdout。
 
-**流式执行**：耗时命令（`--rkp-issue`、`--keybox`、`--self-update install`）用
+**流式执行**：耗时命令（`--rkp-issue`、`--keybox`）用
 `callStream`，stderr 直接当进度日志展示；没有 `ksu.spawn` 时自动退回一次性执行。
 
 **降级**：`hasHost()` 为假时页面只读，不发起任何命令；`ksu.getPackagesInfo` /
